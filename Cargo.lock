@@ -1696,9 +1696,10 @@ dependencies = [
 
 [[package]]
 name = "lanview"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",
  "eframe",

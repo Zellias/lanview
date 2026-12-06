@@ -174,11 +174,13 @@ fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
         let mut inj = input::Injector::new();
         while let Ok(msg) = reader.recv::<ClientMsg>() {
             match msg {
-                ClientMsg::Settings { h264, quality, fps, bitrate_kbps } => {
+                ClientMsg::Settings { h264, quality, fps, bitrate_kbps, remote_cursor } => {
                     st_r.quality.store(quality.clamp(10, 100), Ordering::Relaxed);
                     st_r.fps.store(fps.clamp(5, 60), Ordering::Relaxed);
                     st_r.bitrate_kbps.store(bitrate_kbps.clamp(500, 100_000), Ordering::Relaxed);
                     st_r.h264.store(h264, Ordering::Relaxed);
+                    st_r.remote_cursor.store(remote_cursor, Ordering::Relaxed);
+                    st_r.ready.store(true, Ordering::SeqCst);
                     st_r.keyframe.store(true, Ordering::Relaxed);
                 }
                 ClientMsg::RequestKeyframe => st_r.keyframe.store(true, Ordering::Relaxed),
@@ -226,6 +228,10 @@ struct StreamSettings {
     fps: AtomicU8,
     bitrate_kbps: AtomicU32,
     keyframe: AtomicBool,
+    /// Draw the Mac's own cursor into the video. Off by default: the viewer shows its local cursor (no lag).
+    remote_cursor: AtomicBool,
+    /// The viewer's first Settings message has arrived (capture waits for it to pick the cursor mode).
+    ready: AtomicBool,
 }
 
 impl Default for StreamSettings {
@@ -236,6 +242,8 @@ impl Default for StreamSettings {
             fps: AtomicU8::new(30),
             bitrate_kbps: AtomicU32::new(8000),
             keyframe: AtomicBool::new(true),
+            remote_cursor: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
         }
     }
 }
@@ -258,7 +266,8 @@ fn make_encoder(_w: usize, _h: usize, st: &StreamSettings) -> Result<openh264::e
         .skip_frames(false)
         .qp(QpRange::new(min_qp, max_qp))
         .complexity(Complexity::Low)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(240))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(3600))
+        // No periodic keyframes: TCP never loses data, and a big keyframe stalls Wi-Fi every few seconds.
         // Slices let OpenH264 encode one frame on several cores (12.8 -> 4.9 ms at 1080p, +6% size).
         .max_slice_len(30000)
         .num_threads(8);
@@ -274,7 +283,12 @@ struct Slot {
     error: Option<String>,
 }
 
-fn capture_thread(slot: Arc<(Mutex<Slot>, std::sync::Condvar)>, alive: Arc<AtomicBool>) {
+fn capture_thread(slot: Arc<(Mutex<Slot>, std::sync::Condvar)>, alive: Arc<AtomicBool>, st: Arc<StreamSettings>) {
+    // the viewer's first Settings message says whether to draw the Mac cursor into the picture
+    let t0 = Instant::now();
+    while !st.ready.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(1500) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let fail = |msg: String| {
         let (m, cv) = &*slot;
         m.lock().unwrap().error = Some(msg);
@@ -286,7 +300,7 @@ fn capture_thread(slot: Arc<(Mutex<Slot>, std::sync::Condvar)>, alive: Arc<Atomi
     let capture_fps = (refresh.round() as u32).clamp(60, 144);
     let mut cap = match Capturer::build(Options {
         fps: capture_fps,
-        show_cursor: true,
+        show_cursor: st.remote_cursor.load(Ordering::Relaxed),
         show_highlight: false,
         target: None,
         crop_area: None,
@@ -321,14 +335,15 @@ enum Job {
 
 /// Three-stage pipeline so convert / encode / send overlap on different frames:
 ///   this thread: pace + newest frame + BGRA->YUV   ->   encoder thread   ->   sender thread
-fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st: &StreamSettings) -> Result<()> {
+fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_arc: &Arc<StreamSettings>) -> Result<()> {
+    let st: &StreamSettings = st_arc;
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc::sync_channel;
     let fps = &st.fps;
     let slot = Arc::new((Mutex::new(Slot::default()), std::sync::Condvar::new()));
     {
-        let (slot, alive) = (slot.clone(), alive.clone());
-        std::thread::spawn(move || capture_thread(slot, alive));
+        let (slot, alive, st) = (slot.clone(), alive.clone(), st_arc.clone());
+        std::thread::spawn(move || capture_thread(slot, alive, st));
     }
     let failed = AtomicBool::new(false);
     let err: Mutex<Option<String>> = Mutex::new(None);

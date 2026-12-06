@@ -61,7 +61,7 @@ pub enum ClientMsg {
     Key { evdev: u16, down: bool },
     /// Stream settings. `h264` selects the codec; `quality` (1..=100) only applies to JPEG;
     /// `bitrate_kbps` only to H.264.
-    Settings { h264: bool, quality: u8, fps: u8, bitrate_kbps: u32 },
+    Settings { h264: bool, quality: u8, fps: u8, bitrate_kbps: u32, remote_cursor: bool },
     /// The viewer lost sync (decode error / new window): send a keyframe now.
     RequestKeyframe,
 }

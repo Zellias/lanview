@@ -15,7 +15,8 @@ use std::{
 pub struct Frame {
     pub w: usize,
     pub h: usize,
-    pub rgba: Vec<u8>,
+    /// Ready for the GPU texture: built on the decoder thread so the UI thread only hands it over.
+    pub pixels: Vec<eframe::egui::Color32>,
     pub decode_us: u32,
 }
 
@@ -60,11 +61,12 @@ impl Control {
 pub struct StreamPrefs {
     pub h264: bool,
     pub bitrate_kbps: u32,
+    pub remote_cursor: bool,
 }
 
 impl StreamPrefs {
     pub fn message(self) -> ClientMsg {
-        ClientMsg::Settings { h264: self.h264, quality: 75, fps: 60, bitrate_kbps: self.bitrate_kbps }
+        ClientMsg::Settings { h264: self.h264, quality: 75, fps: 60, bitrate_kbps: self.bitrate_kbps, remote_cursor: self.remote_cursor }
     }
 }
 
@@ -115,12 +117,16 @@ pub fn resolve(arg: Option<&str>) -> Result<Target> {
     bail!("no LanView server found on this network")
 }
 
-fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
-    for p in rgb.chunks_exact(3) {
-        out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+fn rgb_to_pixels(rgb: &[u8]) -> Vec<eframe::egui::Color32> {
+    rgb.chunks_exact(3).map(|p| eframe::egui::Color32::from_rgb(p[0], p[1], p[2])).collect()
+}
+
+/// RGBA bytes -> Color32 without copying when possible (Color32 is 4 bytes, alignment 1).
+fn rgba_to_pixels(rgba: Vec<u8>) -> Vec<eframe::egui::Color32> {
+    match bytemuck::try_cast_vec::<u8, eframe::egui::Color32>(rgba) {
+        Ok(v) => v,
+        Err((_, rgba)) => rgba.chunks_exact(4).map(|p| eframe::egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])).collect(),
     }
-    out
 }
 
 fn connect_once(
@@ -223,7 +229,7 @@ fn connect_once(
                                 let (w, h) = yuv.dimensions();
                                 let mut rgba = vec![0u8; w * h * 4];
                                 yuv.write_rgba8(&mut rgba);
-                                emit(Event::Frame(Frame { w, h, rgba, decode_us: t.elapsed().as_micros() as u32 }));
+                                emit(Event::Frame(Frame { w, h, pixels: rgba_to_pixels(rgba), decode_us: t.elapsed().as_micros() as u32 }));
                             }
                             Ok(None) => {}
                             Err(_) => {
@@ -239,7 +245,7 @@ fn connect_once(
                         emit(Event::Frame(Frame {
                             w: info.width as usize,
                             h: info.height as usize,
-                            rgba: rgb_to_rgba(&rgb),
+                            pixels: rgb_to_pixels(&rgb),
                             decode_us: t.elapsed().as_micros() as u32,
                         }));
                     }
@@ -249,6 +255,7 @@ fn connect_once(
         });
 
         let recv_result = (|| -> Result<()> {
+            let mut last_resync = std::time::Instant::now() - Duration::from_secs(10);
             loop {
                 match session.reader.recv::<ServerMsg>()? {
                     ServerMsg::NewToken { id, token } => {
@@ -262,9 +269,12 @@ fn connect_once(
                     video => {
                         let (m, cv) = &*q;
                         let mut g = m.lock().unwrap();
-                        if g.items.len() >= 6 {
+                        // A Wi-Fi hiccup delivers a burst of frames at once; that is normal and gets decoded
+                        // quickly. Only give up (drop + keyframe, which is itself expensive) when really far behind.
+                        if g.items.len() >= 45 && last_resync.elapsed() > Duration::from_secs(3) {
                             g.items.clear();
                             g.resync = true;
+                            last_resync = std::time::Instant::now();
                             drop(g);
                             writer.lock().unwrap().send(&ClientMsg::RequestKeyframe)?;
                             g = m.lock().unwrap();

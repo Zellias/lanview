@@ -41,6 +41,8 @@ pub struct ViewerPanel {
     bitrate_mbps: u32,
     ctrl_as_cmd: bool,
     natural_scroll: bool,
+    remote_cursor: bool,
+    ui_us: u64,
     // input state
     prev_mods: egui::Modifiers,
     pressed_mods: Vec<u16>,
@@ -67,9 +69,11 @@ impl ViewerPanel {
             texture: None,
             seen_seq: 0,
             h264: true,
-            bitrate_mbps: 40, // highest quality; lower it on weak Wi-Fi
+            bitrate_mbps: 20, // 40+ = highest quality, but big bursts on weak Wi-Fi
             ctrl_as_cmd: !cfg!(target_os = "macos"),
             natural_scroll: false,
+            remote_cursor: false,
+            ui_us: 0,
             prev_mods: Default::default(),
             pressed_mods: vec![],
             last_pos: (-1.0, -1.0),
@@ -86,7 +90,7 @@ impl ViewerPanel {
     }
 
     fn prefs(&self) -> net::StreamPrefs {
-        net::StreamPrefs { h264: self.h264, bitrate_kbps: self.bitrate_mbps * 1000 }
+        net::StreamPrefs { h264: self.h264, bitrate_kbps: self.bitrate_mbps * 1000, remote_cursor: self.remote_cursor }
     }
 
     fn connect(&mut self, ctx: &egui::Context, dest: net::Dest, name: String, pin: Option<String>) {
@@ -221,6 +225,7 @@ impl ViewerPanel {
             ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("quality (Mbit/s)"));
             ui.checkbox(&mut self.ctrl_as_cmd, "Use Ctrl as Cmd on the Mac (Ctrl+C = copy)");
             ui.checkbox(&mut self.natural_scroll, "Reverse scroll direction");
+            ui.checkbox(&mut self.remote_cursor, "Draw the Mac's cursor in the picture (laggier; applies on next connect)");
         });
     }
 
@@ -272,11 +277,13 @@ impl ViewerPanel {
             let dus = self.shared.decode_us.load(Ordering::Relaxed);
             let (d_frames, d_us) = (dec - self.stats.1, dus - self.stats.2);
             self.stats_text = format!(
-                "{:.0} fps received · {:.0} fps shown · decode {:.1} ms",
+                "{:.0} fps received · {:.0} fps shown · decode {:.1} ms · upload {:.1} ms",
                 d_frames as f64 / secs,
                 (self.shown - self.stats.3) as f64 / secs,
-                d_us as f64 / 1000.0 / d_frames.max(1) as f64
+                d_us as f64 / 1000.0 / d_frames.max(1) as f64,
+                self.ui_us as f64 / 1000.0 / (self.shown - self.stats.3).max(1) as f64
             );
+            self.ui_us = 0;
             self.stats = (std::time::Instant::now(), dec, dus, self.shown, 0);
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -287,11 +294,13 @@ impl ViewerPanel {
             self.seen_seq = seq;
             if let Some(f) = self.shared.frame.lock().unwrap().take() {
                 self.shown += 1;
-                let img = egui::ColorImage::from_rgba_premultiplied([f.w, f.h], &f.rgba); // alpha is always 255: skips the per-pixel multiply
+                let t_up = std::time::Instant::now();
+                let img = egui::ColorImage::new([f.w, f.h], f.pixels);
                 match &mut self.texture {
                     Some(t) => t.set(img, TextureOptions::LINEAR),
                     None => self.texture = Some(ctx.load_texture("remote", img, TextureOptions::LINEAR)),
                 }
+                self.ui_us += t_up.elapsed().as_micros() as u64;
             }
         }
 
@@ -326,8 +335,8 @@ impl ViewerPanel {
                 egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
             )
         });
-        if resp.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
+        if resp.hovered() && self.remote_cursor {
+            ctx.set_cursor_icon(egui::CursorIcon::None); // the Mac draws its own cursor in the picture
         }
         self.forward_input(ctx, img_rect);
     }
@@ -458,7 +467,7 @@ pub fn probe(args: &[String]) -> anyhow::Result<()> {
     let (etx, erx) = mpsc::channel();
     let ctl = Arc::new(net::Control::default());
     let c2 = ctl.clone();
-    let prefs = net::StreamPrefs { h264: std::env::var_os("LANVIEW_JPEG").is_none(), bitrate_kbps: 8000 };
+    let prefs = net::StreamPrefs { h264: std::env::var_os("LANVIEW_JPEG").is_none(), bitrate_kbps: 8000, remote_cursor: false };
     std::thread::spawn(move || net::run(net::Dest::Arg(addr), pin, prefs, rx, c2, move |e| { let _ = etx.send(e); }));
     let _keep = tx;
     let (mut n, mut first, mut t0) = (0u32, true, std::time::Instant::now());
