@@ -507,6 +507,13 @@ impl ViewerPanel {
                 }
                 egui::Event::Key { key, physical_key, pressed, .. } => {
                     if let Some(code) = keys::to_evdev(physical_key.unwrap_or(key)) {
+                        if pressed {
+                            if !self.pressed_mods.contains(&code) {
+                                self.pressed_mods.push(code);
+                            }
+                        } else {
+                            self.pressed_mods.retain(|&c| c != code);
+                        }
                         self.send(ClientMsg::Key { evdev: code, down: pressed });
                     }
                 }

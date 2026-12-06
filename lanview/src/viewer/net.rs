@@ -172,7 +172,9 @@ fn connect_once(
             }
         },
     };
-    stream.set_read_timeout(None)?;
+    // The Mac sends video or a keep-alive at least every second, so 5 s of silence means the link
+    // is dead (Wi-Fi dropped, Mac asleep): give up and reconnect instead of freezing.
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     emit(Event::Status(format!("Connected to {}", target.name)));
 
     let done = Arc::new(AtomicBool::new(false));
@@ -180,6 +182,7 @@ fn connect_once(
     let (writer_w, rx_w, done_w) = (writer.clone(), rx.clone(), done.clone());
     let wt = std::thread::spawn(move || {
         let _ = writer_w.lock().unwrap().send(&prefs.message());
+        let _ = writer_w.lock().unwrap().send(&ClientMsg::Caps { ping: true });
         let rx = rx_w.lock().unwrap();
         while !done_w.load(Ordering::SeqCst) {
             match rx.recv_timeout(Duration::from_millis(200)) {
@@ -279,6 +282,7 @@ fn connect_once(
                         keys::save_viewer_token(&target.name, id, token)?;
                         emit(Event::Paired);
                     }
+                    ServerMsg::Ping => {}
                     ServerMsg::Notice(m) => {
                         *notice.lock().unwrap() = Some(m.clone());
                         emit(Event::Notice(m))

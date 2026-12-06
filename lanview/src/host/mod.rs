@@ -137,8 +137,45 @@ fn pin_if_allowed() -> Option<String> {
     keys::load_pin().ok()
 }
 
+/// Keeps the Mac's display awake (and wakes it) while a viewer is connected; ends with the session.
+struct StayAwake(Option<std::process::Child>);
+
+impl StayAwake {
+    fn start() -> Self {
+        Self(std::process::Command::new("/usr/bin/caffeinate").args(["-d", "-i", "-u"]).spawn().ok())
+    }
+}
+
+impl Drop for StayAwake {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// A small kernel send buffer: when Wi-Fi slows down, frames are skipped at the source instead of
+/// piling up seconds of video in the socket (that pile-up is what turns a hiccup into lag).
+fn limit_send_buffer(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let size: libc::c_int = 512 * 1024;
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &size as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
 fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
     stream.set_nodelay(true)?;
+    limit_send_buffer(&stream);
+    // a viewer that vanished (laptop closed, Wi-Fi gone) is noticed instead of blocking forever
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let pin = pin_if_allowed();
     let session = match secure::host_accept(stream.try_clone()?, pin.as_deref()) {
@@ -157,6 +194,7 @@ fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
     stream.set_read_timeout(None)?;
     eprintln!("viewer connected (new pairing: {})", session.paired_now);
     status.lock().unwrap().viewer = Some(peer.to_string());
+    let _awake = StayAwake::start();
 
     // Only one viewer at a time: the newest one wins.
     let alive = Arc::new(AtomicBool::new(true));
@@ -184,9 +222,11 @@ fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
                     st_r.keyframe.store(true, Ordering::Relaxed);
                 }
                 ClientMsg::RequestKeyframe => st_r.keyframe.store(true, Ordering::Relaxed),
+                ClientMsg::Caps { ping } => st_r.ping.store(ping, Ordering::Relaxed),
                 other => inj.handle(other),
             }
         }
+        inj.release_all();
         alive_r.store(false, Ordering::SeqCst);
         let _ = sock.shutdown(std::net::Shutdown::Both);
     });
@@ -232,6 +272,8 @@ struct StreamSettings {
     remote_cursor: AtomicBool,
     /// The viewer's first Settings message has arrived (capture waits for it to pick the cursor mode).
     ready: AtomicBool,
+    /// The viewer understands `ServerMsg::Ping`.
+    ping: AtomicBool,
 }
 
 impl Default for StreamSettings {
@@ -244,6 +286,7 @@ impl Default for StreamSettings {
             keyframe: AtomicBool::new(true),
             remote_cursor: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            ping: AtomicBool::new(false),
         }
     }
 }
@@ -353,6 +396,7 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
     std::thread::scope(|sc| {
         let (jtx, jrx) = sync_channel::<Job>(1); // capacity 1: if the encoder is busy we skip frames at the source
         let (otx, orx) = sync_channel::<ServerMsg>(3);
+        let ping_tx = otx.clone();
         let (failed, err, sent, bytes, busy_us) = (&failed, &err, &sent, &bytes, &busy_us);
 
         // stage 3: network
@@ -418,7 +462,7 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
         });
 
         // stage 1: pace, take the newest frame, convert
-        let (mut last_seq, mut next_due) = (0u64, Instant::now());
+        let (mut last_seq, mut next_due, mut last_out) = (0u64, Instant::now(), Instant::now());
         let (mut stat_t, mut stat_seq, mut stat_sent, mut stat_bytes, mut stat_busy) = (Instant::now(), 0u64, 0u64, 0u64, 0u64);
         while alive.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
             // Fixed-schedule pacing: sleep() wakes ~1 ms late on macOS, which would otherwise add up (56 fps instead of 60).
@@ -441,6 +485,11 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
                 let mut g = m.lock().unwrap();
                 while g.seq == last_seq && g.error.is_none() && alive.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
                     g = cv.wait_timeout(g, Duration::from_millis(250)).unwrap().0;
+                    // static screen = no frames: send a keep-alive so the viewer knows the link is up
+                    if st.ping.load(Ordering::Relaxed) && last_out.elapsed() > Duration::from_secs(1) {
+                        let _ = ping_tx.try_send(ServerMsg::Ping);
+                        last_out = Instant::now();
+                    }
                 }
                 if let Some(e) = g.error.clone() {
                     *err.lock().unwrap() = Some(e);
@@ -475,6 +524,7 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
             if jtx.send(job).is_err() {
                 break;
             }
+            last_out = Instant::now();
 
             if debug && stat_t.elapsed() >= Duration::from_secs(5) {
                 let secs = stat_t.elapsed().as_secs_f64();

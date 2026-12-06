@@ -40,6 +40,9 @@ pub enum ServerMsg {
     NewToken { id: [u8; 16], token: [u8; 32] },
     /// A human-readable problem on the Mac (e.g. missing permission) to show in the viewer.
     Notice(String),
+    /// Keep-alive while the screen is static (only sent to viewers that announced `Caps { ping: true }`),
+    /// so the viewer can notice a dead link within seconds and reconnect.
+    Ping,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,4 +67,6 @@ pub enum ClientMsg {
     Settings { h264: bool, quality: u8, fps: u8, bitrate_kbps: u32, remote_cursor: bool },
     /// The viewer lost sync (decode error / new window): send a keyframe now.
     RequestKeyframe,
+    /// What this viewer understands. Sent once after `Settings`.
+    Caps { ping: bool },
 }
