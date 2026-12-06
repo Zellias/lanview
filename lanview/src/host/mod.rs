@@ -244,18 +244,19 @@ fn make_encoder(_w: usize, _h: usize, st: &StreamSettings) -> Result<openh264::e
     use openh264::encoder::*;
     // Quality mode keeps every frame (bitrate mode + frame skipping dropped ~60% of frames in motion).
     // The "Mbit/s" slider picks how coarse the picture may get.
-    let max_qp = match st.bitrate_kbps.load(Ordering::Relaxed) {
-        20_000.. => 28,
-        8_000.. => 34,
-        4_000.. => 38,
-        _ => 42,
+    let (min_qp, max_qp) = match st.bitrate_kbps.load(Ordering::Relaxed) {
+        40_000.. => (10, 20), // highest quality (default)
+        20_000.. => (12, 26),
+        8_000.. => (16, 32),
+        4_000.. => (18, 38),
+        _ => (20, 42),
     };
     let cfg = EncoderConfig::new()
         .usage_type(UsageType::ScreenContentRealTime)
         .max_frame_rate(FrameRate::from_hz(60.0))
         .rate_control_mode(RateControlMode::Quality)
         .skip_frames(false)
-        .qp(QpRange::new(16, max_qp))
+        .qp(QpRange::new(min_qp, max_qp))
         .complexity(Complexity::Low)
         .intra_frame_period(IntraFramePeriod::from_num_frames(240))
         // Slices let OpenH264 encode one frame on several cores (12.8 -> 4.9 ms at 1080p, +6% size).
@@ -279,8 +280,12 @@ fn capture_thread(slot: Arc<(Mutex<Slot>, std::sync::Condvar)>, alive: Arc<Atomi
         m.lock().unwrap().error = Some(msg);
         cv.notify_all();
     };
+    // Ask for frames at the display's own refresh rate. Asking for 60 on a 100 Hz display makes macOS
+    // skip every other refresh (=> 50 fps). The encoder loop below paces the stream to the target fps.
+    let refresh = core_graphics::display::CGDisplay::main().display_mode().map(|m| m.refresh_rate()).unwrap_or(0.0);
+    let capture_fps = (refresh.round() as u32).clamp(60, 144);
     let mut cap = match Capturer::build(Options {
-        fps: 60,
+        fps: capture_fps,
         show_cursor: true,
         show_highlight: false,
         target: None,
@@ -309,104 +314,174 @@ fn capture_thread(slot: Arc<(Mutex<Slot>, std::sync::Condvar)>, alive: Arc<Atomi
     cap.stop_capture();
 }
 
+enum Job {
+    Yuv { w: usize, h: usize, yuv: openh264::formats::YUVBuffer },
+    Bgra { w: usize, h: usize, data: Vec<u8> },
+}
+
+/// Three-stage pipeline so convert / encode / send overlap on different frames:
+///   this thread: pace + newest frame + BGRA->YUV   ->   encoder thread   ->   sender thread
 fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st: &StreamSettings) -> Result<()> {
-    let (quality, fps) = (&st.quality, &st.fps);
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::sync_channel;
+    let fps = &st.fps;
     let slot = Arc::new((Mutex::new(Slot::default()), std::sync::Condvar::new()));
     {
         let (slot, alive) = (slot.clone(), alive.clone());
         std::thread::spawn(move || capture_thread(slot, alive));
     }
-
-    let mut encoder: Option<(openh264::encoder::Encoder, usize, usize, u32)> = None;
-    let mut last_seq = 0u64;
-    let mut last_start = Instant::now() - Duration::from_secs(1);
+    let failed = AtomicBool::new(false);
+    let err: Mutex<Option<String>> = Mutex::new(None);
+    let (sent, bytes, busy_us) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let debug = std::env::var_os("LANVIEW_DEBUG").is_some();
-    let (mut stat_t, mut stat_seq, mut sent, mut bytes, mut busy) = (Instant::now(), 0u64, 0u32, 0usize, 0.0f64);
-    let mut jpeg = Vec::with_capacity(512 * 1024);
 
-    while alive.load(Ordering::SeqCst) {
-        // pace: don't encode faster than the requested fps
-        let min_gap = Duration::from_micros(1_000_000 / fps.load(Ordering::Relaxed).max(1) as u64);
-        let due = last_start + min_gap;
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
-        }
-        // wait for a frame newer than the last one we encoded, then take the freshest
-        let (w, h, data) = {
-            let (m, cv) = &*slot;
-            let mut g = m.lock().unwrap();
-            while g.seq == last_seq && g.error.is_none() && alive.load(Ordering::SeqCst) {
-                g = cv.wait_timeout(g, Duration::from_millis(250)).unwrap().0;
+    std::thread::scope(|sc| {
+        let (jtx, jrx) = sync_channel::<Job>(1); // capacity 1: if the encoder is busy we skip frames at the source
+        let (otx, orx) = sync_channel::<ServerMsg>(3);
+        let (failed, err, sent, bytes, busy_us) = (&failed, &err, &sent, &bytes, &busy_us);
+
+        // stage 3: network
+        sc.spawn(move || {
+            for m in orx {
+                if let Err(e) = writer.send(&m) {
+                    *err.lock().unwrap() = Some(e.to_string());
+                    failed.store(true, Ordering::SeqCst);
+                    break;
+                }
             }
-            if let Some(e) = g.error.clone() {
-                bail!("{e}");
+        });
+
+        // stage 2: encode
+        sc.spawn(move || {
+            let mut encoder: Option<(openh264::encoder::Encoder, usize, usize, u32)> = None;
+            let mut jpeg = Vec::with_capacity(512 * 1024);
+            for job in jrx {
+                let t = Instant::now();
+                let msg: Result<ServerMsg> = (|| match job {
+                    Job::Yuv { w, h, yuv } => {
+                        let kbps = st.bitrate_kbps.load(Ordering::Relaxed);
+                        if encoder.as_ref().is_none_or(|(_, ew, eh, ek)| (*ew, *eh, *ek) != (w & !1, h & !1, kbps)) {
+                            encoder = Some((make_encoder(w, h, st)?, w & !1, h & !1, kbps));
+                            st.keyframe.store(true, Ordering::Relaxed);
+                        }
+                        let (enc, _, _, _) = encoder.as_mut().unwrap();
+                        if st.keyframe.swap(false, Ordering::Relaxed) {
+                            enc.force_intra_frame();
+                        }
+                        let bits = enc.encode(&yuv)?;
+                        let keyframe = matches!(bits.frame_type(), openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I);
+                        Ok(ServerMsg::Video { width: w as u32, height: h as u32, keyframe, data: bits.to_vec() })
+                    }
+                    Job::Bgra { w, h, data } => {
+                        jpeg.clear();
+                        jpeg_encoder::Encoder::new(&mut jpeg, st.quality.load(Ordering::Relaxed))
+                            .encode(&data, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)?;
+                        Ok(ServerMsg::Frame { width: w as u32, height: h as u32, jpeg: jpeg.clone() })
+                    }
+                })();
+                match msg {
+                    Ok(m) => {
+                        if let ServerMsg::Video { data, .. } = &m {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        }
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        busy_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if otx.send(m).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        *err.lock().unwrap() = Some(e.to_string());
+                        failed.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
             }
-            if !alive.load(Ordering::SeqCst) {
+        });
+
+        // stage 1: pace, take the newest frame, convert
+        let (mut last_seq, mut next_due) = (0u64, Instant::now());
+        let (mut stat_t, mut stat_seq, mut stat_sent, mut stat_bytes, mut stat_busy) = (Instant::now(), 0u64, 0u64, 0u64, 0u64);
+        while alive.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
+            // Fixed-schedule pacing: sleep() wakes ~1 ms late on macOS, which would otherwise add up (56 fps instead of 60).
+            let gap = Duration::from_micros(1_000_000 / fps.load(Ordering::Relaxed).max(1) as u64);
+            next_due += gap;
+            let now = Instant::now();
+            if next_due + gap < now {
+                next_due = now; // fell behind (keyframe, load): don't catch up with a burst
+            }
+            if let Some(wait) = next_due.checked_duration_since(now) {
+                if wait > Duration::from_millis(2) {
+                    std::thread::sleep(wait - Duration::from_millis(1));
+                }
+                while Instant::now() < next_due {
+                    std::thread::yield_now();
+                }
+            }
+            let (w, h, data) = {
+                let (m, cv) = &*slot;
+                let mut g = m.lock().unwrap();
+                while g.seq == last_seq && g.error.is_none() && alive.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
+                    g = cv.wait_timeout(g, Duration::from_millis(250)).unwrap().0;
+                }
+                if let Some(e) = g.error.clone() {
+                    *err.lock().unwrap() = Some(e);
+                    failed.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if !alive.load(Ordering::SeqCst) || failed.load(Ordering::SeqCst) {
+                    break;
+                }
+                last_seq = g.seq;
+                match g.frame.take() {
+                    Some(f) => f,
+                    None => continue,
+                }
+            };
+            let stride = data.len() / h;
+            let data = if stride == w * 4 {
+                data
+            } else {
+                let mut v = Vec::with_capacity(w * h * 4);
+                for row in 0..h {
+                    v.extend_from_slice(&data[row * stride..row * stride + w * 4]);
+                }
+                v
+            };
+            let job = if st.h264.load(Ordering::Relaxed) {
+                let src = openh264::formats::BgraSliceU8::new(&data, (w, h));
+                Job::Yuv { w, h, yuv: openh264::formats::YUVBuffer::from_rgb8_source(src) }
+            } else {
+                Job::Bgra { w, h, data }
+            };
+            if jtx.send(job).is_err() {
                 break;
             }
-            last_seq = g.seq;
-            match g.frame.take() {
-                Some(f) => f,
-                None => continue,
-            }
-        };
-        last_start = Instant::now();
-        let work = Instant::now();
 
-        let stride = data.len() / h;
-        let packed: std::borrow::Cow<[u8]> = if stride == w * 4 {
-            std::borrow::Cow::Borrowed(&data[..])
-        } else {
-            let mut v = Vec::with_capacity(w * h * 4);
-            for row in 0..h {
-                v.extend_from_slice(&data[row * stride..row * stride + w * 4]);
+            if debug && stat_t.elapsed() >= Duration::from_secs(5) {
+                let secs = stat_t.elapsed().as_secs_f64();
+                let seq = slot.0.lock().unwrap().seq;
+                let (s_now, b_now, u_now) = (sent.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed), busy_us.load(Ordering::Relaxed));
+                let n = (s_now - stat_sent).max(1) as f64;
+                eprintln!(
+                    "[stats] captured {:.1} fps, sent {:.1} fps, {:.1} Mbit/s, encode {:.1} ms/frame",
+                    (seq - stat_seq) as f64 / secs,
+                    (s_now - stat_sent) as f64 / secs,
+                    (b_now - stat_bytes) as f64 * 8.0 / 1e6 / secs,
+                    (u_now - stat_busy) as f64 / 1000.0 / n
+                );
+                (stat_t, stat_seq, stat_sent, stat_bytes, stat_busy) = (Instant::now(), seq, s_now, b_now, u_now);
             }
-            std::borrow::Cow::Owned(v)
-        };
-        if st.h264.load(Ordering::Relaxed) {
-            let kbps = st.bitrate_kbps.load(Ordering::Relaxed);
-            if encoder.as_ref().is_none_or(|(_, ew, eh, ek)| (*ew, *eh, *ek) != (w & !1, h & !1, kbps)) {
-                encoder = Some((make_encoder(w, h, st)?, w & !1, h & !1, kbps));
-                st.keyframe.store(true, Ordering::Relaxed);
-            }
-            let (enc, _, _, _) = encoder.as_mut().unwrap();
-            if st.keyframe.swap(false, Ordering::Relaxed) {
-                enc.force_intra_frame();
-            }
-            let src = openh264::formats::BgraSliceU8::new(&packed, (w, h));
-            let yuv = openh264::formats::YUVBuffer::from_rgb8_source(src);
-            let bits = enc.encode(&yuv)?;
-            let keyframe = matches!(bits.frame_type(), openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I);
-            let data = bits.to_vec();
-            if data.is_empty() {
-                continue;
-            }
-            bytes += data.len();
-            sent += 1;
-            busy += work.elapsed().as_secs_f64();
-            writer.send(&ServerMsg::Video { width: w as u32, height: h as u32, keyframe, data })?;
-        } else {
-            jpeg.clear();
-            jpeg_encoder::Encoder::new(&mut jpeg, quality.load(Ordering::Relaxed))
-                .encode(&packed, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)?;
-            sent += 1;
-            busy += work.elapsed().as_secs_f64();
-            writer.send(&ServerMsg::Frame { width: w as u32, height: h as u32, jpeg: jpeg.clone() })?;
         }
+        drop(jtx); // ends the encoder stage, which ends the sender stage
+    });
 
-        if debug && stat_t.elapsed() >= Duration::from_secs(5) {
-            let secs = stat_t.elapsed().as_secs_f64();
-            let seq = slot.0.lock().unwrap().seq;
-            eprintln!(
-                "[stats] captured {:.1} fps, sent {:.1} fps (skipped at source: {}), {:.1} Mbit/s, encode {:.1} ms/frame",
-                (seq - stat_seq) as f64 / secs,
-                sent as f64 / secs,
-                (seq - stat_seq).saturating_sub(sent as u64),
-                bytes as f64 * 8.0 / 1e6 / secs,
-                busy / sent.max(1) as f64 * 1000.0
-            );
-            (stat_t, stat_seq, sent, bytes, busy) = (Instant::now(), seq, 0, 0, 0.0);
-        }
+    if failed.load(Ordering::SeqCst) {
+        let e = err.lock().unwrap().take().unwrap_or_else(|| "stream stopped".into());
+        bail!("{e}");
     }
     Ok(())
 }

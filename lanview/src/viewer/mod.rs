@@ -67,7 +67,7 @@ impl ViewerPanel {
             texture: None,
             seen_seq: 0,
             h264: true,
-            bitrate_mbps: 8,
+            bitrate_mbps: 40, // highest quality; lower it on weak Wi-Fi
             ctrl_as_cmd: !cfg!(target_os = "macos"),
             natural_scroll: false,
             prev_mods: Default::default(),
@@ -218,7 +218,7 @@ impl ViewerPanel {
         ui.add_space(10.0);
         ui.collapsing("Settings", |ui| {
             ui.checkbox(&mut self.h264, "H.264 video (smooth, low bandwidth)");
-            ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=40).text("max Mbit/s"));
+            ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("quality (Mbit/s)"));
             ui.checkbox(&mut self.ctrl_as_cmd, "Use Ctrl as Cmd on the Mac (Ctrl+C = copy)");
             ui.checkbox(&mut self.natural_scroll, "Reverse scroll direction");
         });
@@ -244,7 +244,7 @@ impl ViewerPanel {
                 }
                 let mut changed = false;
                 changed |= ui.checkbox(&mut self.h264, "H.264").changed();
-                changed |= ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=40).text("Mbit/s")).changed();
+                changed |= ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("quality (Mbit/s)")).changed();
                 if changed {
                     if let Some(a) = &self.active {
                         let _ = a.tx.send(self.prefs().message());
