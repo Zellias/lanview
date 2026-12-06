@@ -177,6 +177,7 @@ fn connect_once(
         }
     });
 
+    let notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut h264 = openh264::decoder::Decoder::new()?;
     let mut need_key = true;
     let result = (|| -> Result<()> {
@@ -186,7 +187,10 @@ fn connect_once(
                     keys::save_viewer_token(&target.name, id, token)?;
                     emit(Event::Paired);
                 }
-                ServerMsg::Notice(m) => emit(Event::Notice(m)),
+                ServerMsg::Notice(m) => {
+                    *notice.lock().unwrap() = Some(m.clone());
+                    emit(Event::Notice(m))
+                }
                 ServerMsg::Video { keyframe, data, .. } => {
                     if need_key && !keyframe {
                         continue;
@@ -218,6 +222,10 @@ fn connect_once(
     done.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = wt.join();
+    // If the Mac told us why it hung up, show that instead of a bare "connection closed".
+    if let (Err(_), Some(n)) = (&result, notice.lock().unwrap().clone()) {
+        bail!("{n}");
+    }
     result.map(|_| true)
 }
 
@@ -253,13 +261,13 @@ pub fn run(
             Ok(true) | Err(_) if ctl.stop.load(Ordering::SeqCst) => return,
             Ok(true) => emit(Event::Status("Connection lost – reconnecting…".into())),
             Err(e) => {
-                emit(Event::Status(format!("Can't reach the Mac ({e:#}) – retrying…")));
+                emit(Event::Status(format!("{e:#}  (retrying…)")));
                 if !fixed && arg.as_deref().is_none_or(|a| !(a.contains('.') || a.contains(':'))) {
                     target = None; // address may have changed: rediscover
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(3));
         while rx.lock().unwrap().try_recv().is_ok() {}
     }
 }
