@@ -1,3 +1,4 @@
+mod gpu;
 mod keys;
 pub mod net;
 
@@ -11,8 +12,8 @@ use std::sync::{
 
 #[derive(Default)]
 struct Shared {
-    frame: Mutex<Option<net::Frame>>,
-    seq: AtomicU64,
+    /// Decoded frames waiting to be shown, oldest first (drawn one per screen refresh).
+    frames: Mutex<std::collections::VecDeque<net::Frame>>,
     status: Mutex<String>,
     need_pin: AtomicBool,
     paired: AtomicBool,
@@ -35,7 +36,11 @@ pub struct ViewerPanel {
     pin: String,
     message: Option<String>,
     texture: Option<TextureHandle>,
-    seen_seq: u64,
+    gpu: Arc<gpu::YuvGpu>,
+    /// Size of the picture currently shown and whether it is drawn by the GPU YUV path.
+    picture: Option<(egui::Vec2, bool)>,
+    backlog_since: Option<std::time::Instant>,
+    upload_us_seen: u64,
     // prefs
     h264: bool,
     bitrate_mbps: u32,
@@ -67,7 +72,10 @@ impl ViewerPanel {
             pin: String::new(),
             message: None,
             texture: None,
-            seen_seq: 0,
+            gpu: Arc::new(gpu::YuvGpu::default()),
+            picture: None,
+            backlog_since: None,
+            upload_us_seen: 0,
             h264: true,
             bitrate_mbps: 20, // 40+ = highest quality, but big bursts on weak Wi-Fi
             ctrl_as_cmd: !cfg!(target_os = "macos"),
@@ -83,6 +91,16 @@ impl ViewerPanel {
             stats_text: String::new(),
             shown: 0,
         }
+        // Testing aid: LANVIEW_CONNECT=<ip[:port]> [LANVIEW_PIN=123456] connects at start-up.
+        .with_autoconnect()
+    }
+
+    fn with_autoconnect(mut self) -> Self {
+        if let Ok(addr) = std::env::var("LANVIEW_CONNECT") {
+            self.pin = std::env::var("LANVIEW_PIN").unwrap_or_default();
+            self.pending_target = Some(net::Dest::Arg(Some(addr)));
+        }
+        self
     }
 
     pub fn in_session(&self) -> bool {
@@ -99,7 +117,7 @@ impl ViewerPanel {
         let shared = self.shared.clone();
         shared.need_pin.store(false, Ordering::SeqCst);
         shared.paired.store(false, Ordering::SeqCst);
-        *shared.frame.lock().unwrap() = None;
+        shared.frames.lock().unwrap().clear();
         *shared.notice.lock().unwrap() = None;
         let c = ctx.clone();
         let (ctl2, prefs) = (ctl.clone(), self.prefs());
@@ -109,8 +127,11 @@ impl ViewerPanel {
                     net::Event::Frame(f) => {
                         shared.decoded.fetch_add(1, Ordering::Relaxed);
                         shared.decode_us.fetch_add(f.decode_us as u64, Ordering::Relaxed);
-                        *shared.frame.lock().unwrap() = Some(f);
-                        shared.seq.fetch_add(1, Ordering::SeqCst);
+                        let mut q = shared.frames.lock().unwrap();
+                        q.push_back(f);
+                        while q.len() > 4 {
+                            q.pop_front(); // window hidden / UI stalled: never build up lag
+                        }
                     }
                     net::Event::Status(s) => *shared.status.lock().unwrap() = s,
                     net::Event::NeedPin => shared.need_pin.store(true, Ordering::SeqCst),
@@ -130,6 +151,7 @@ impl ViewerPanel {
         }
         self.release_mods();
         self.texture = None;
+        self.picture = None;
         self.fullscreen = false;
     }
 
@@ -281,33 +303,74 @@ impl ViewerPanel {
                 d_frames as f64 / secs,
                 (self.shown - self.stats.3) as f64 / secs,
                 d_us as f64 / 1000.0 / d_frames.max(1) as f64,
-                self.ui_us as f64 / 1000.0 / (self.shown - self.stats.3).max(1) as f64
+                {
+                    let up = self.gpu.upload_us.load(Ordering::Relaxed);
+                    let gpu_us = up - self.upload_us_seen;
+                    self.upload_us_seen = up;
+                    (self.ui_us + gpu_us) as f64 / 1000.0 / (self.shown - self.stats.3).max(1) as f64
+                }
             );
+            if std::env::var_os("LANVIEW_DEBUG").is_some() {
+                eprintln!("[viewer] {}", self.stats_text);
+            }
             self.ui_us = 0;
             self.stats = (std::time::Instant::now(), dec, dus, self.shown, 0);
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
-        // upload newest frame
-        let seq = self.shared.seq.load(Ordering::SeqCst);
-        if seq != self.seen_seq {
-            self.seen_seq = seq;
-            if let Some(f) = self.shared.frame.lock().unwrap().take() {
-                self.shown += 1;
-                let t_up = std::time::Instant::now();
-                let img = egui::ColorImage::new([f.w, f.h], f.pixels);
-                match &mut self.texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.texture = Some(ctx.load_texture("remote", img, TextureOptions::LINEAR)),
-                }
-                self.ui_us += t_up.elapsed().as_micros() as u64;
+        // Show exactly one new frame per screen refresh, in order. Taking only the newest one
+        // made the picture skip whenever two frames landed between two refreshes (network jitter),
+        // which is what showed up as 40-50 fps. A small backlog is played out instead, and only
+        // trimmed if it lingers, so latency stays at most one frame higher.
+        let next = {
+            let mut q = self.shared.frames.lock().unwrap();
+            while q.len() > 2 {
+                q.pop_front();
             }
+            if q.len() > 1 {
+                let since = *self.backlog_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() > std::time::Duration::from_millis(300) {
+                    q.pop_front();
+                    self.backlog_since = None;
+                }
+            } else {
+                self.backlog_since = None;
+            }
+            let f = q.pop_front();
+            if !q.is_empty() {
+                ctx.request_repaint(); // next one at the next refresh
+            }
+            f
+        };
+        if let Some(f) = next {
+            self.shown += 1;
+            let t_up = std::time::Instant::now();
+            let size = egui::vec2(f.w as f32, f.h as f32);
+            match f.pixels {
+                net::Pixels::Yuv(p) if !self.gpu.failed() => {
+                    self.gpu.set(p);
+                    self.picture = Some((size, true));
+                }
+                other => {
+                    let px = match other {
+                        net::Pixels::Yuv(p) => p.to_rgba(),
+                        net::Pixels::Rgba(px) => px,
+                    };
+                    let img = egui::ColorImage::new([f.w, f.h], px);
+                    match &mut self.texture {
+                        Some(t) => t.set(img, TextureOptions::LINEAR),
+                        None => self.texture = Some(ctx.load_texture("remote", img, TextureOptions::LINEAR)),
+                    }
+                    self.picture = Some((size, false));
+                }
+            }
+            self.ui_us += t_up.elapsed().as_micros() as u64;
         }
 
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-        let Some(tex) = &self.texture else {
+        let Some((ts, on_gpu)) = self.picture else {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -317,15 +380,18 @@ impl ViewerPanel {
             );
             return;
         };
-        let ts = tex.resolution_vec2();
         let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
         let img_rect = egui::Rect::from_center_size(rect.center(), ts * scale);
-        ui.painter().image(
-            tex.id(),
-            img_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if on_gpu {
+            ui.painter().add(self.gpu.callback(img_rect));
+        } else if let Some(tex) = &self.texture {
+            ui.painter().image(
+                tex.id(),
+                img_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
 
         // keep keyboard focus here and stop egui from using Tab/arrows/Esc for navigation
         resp.request_focus();

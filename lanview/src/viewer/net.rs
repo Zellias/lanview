@@ -12,12 +12,30 @@ use std::{
     time::Duration,
 };
 
+pub enum Pixels {
+    /// H.264: raw planes, converted to RGB by the GPU while drawing.
+    Yuv(super::gpu::Planes),
+    /// JPEG fallback.
+    Rgba(Vec<eframe::egui::Color32>),
+}
+
 pub struct Frame {
     pub w: usize,
     pub h: usize,
-    /// Ready for the GPU texture: built on the decoder thread so the UI thread only hands it over.
-    pub pixels: Vec<eframe::egui::Color32>,
+    pub pixels: Pixels,
     pub decode_us: u32,
+}
+
+/// Copy a plane into a tightly packed buffer (the decoder's rows are padded to its stride).
+fn pack_plane(src: &[u8], stride: usize, w: usize, h: usize) -> Vec<u8> {
+    if stride == w {
+        return src[..w * h].to_vec();
+    }
+    let mut out = Vec::with_capacity(w * h);
+    for row in src.chunks(stride).take(h) {
+        out.extend_from_slice(&row[..w]);
+    }
+    out
 }
 
 pub enum Event {
@@ -121,14 +139,6 @@ fn rgb_to_pixels(rgb: &[u8]) -> Vec<eframe::egui::Color32> {
     rgb.chunks_exact(3).map(|p| eframe::egui::Color32::from_rgb(p[0], p[1], p[2])).collect()
 }
 
-/// RGBA bytes -> Color32 without copying when possible (Color32 is 4 bytes, alignment 1).
-fn rgba_to_pixels(rgba: Vec<u8>) -> Vec<eframe::egui::Color32> {
-    match bytemuck::try_cast_vec::<u8, eframe::egui::Color32>(rgba) {
-        Ok(v) => v,
-        Err((_, rgba)) => rgba.chunks_exact(4).map(|p| eframe::egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])).collect(),
-    }
-}
-
 fn connect_once(
     target: &Target,
     pin: &Option<String>,
@@ -227,9 +237,16 @@ fn connect_once(
                             Ok(Some(yuv)) => {
                                 need_key = false;
                                 let (w, h) = yuv.dimensions();
-                                let mut rgba = vec![0u8; w * h * 4];
-                                yuv.write_rgba8(&mut rgba);
-                                emit(Event::Frame(Frame { w, h, pixels: rgba_to_pixels(rgba), decode_us: t.elapsed().as_micros() as u32 }));
+                                let (sy, su, sv) = yuv.strides();
+                                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                                let planes = super::gpu::Planes {
+                                    w,
+                                    h,
+                                    y: pack_plane(yuv.y(), sy, w, h),
+                                    u: pack_plane(yuv.u(), su, cw, ch),
+                                    v: pack_plane(yuv.v(), sv, cw, ch),
+                                };
+                                emit(Event::Frame(Frame { w, h, pixels: Pixels::Yuv(planes), decode_us: t.elapsed().as_micros() as u32 }));
                             }
                             Ok(None) => {}
                             Err(_) => {
@@ -245,7 +262,7 @@ fn connect_once(
                         emit(Event::Frame(Frame {
                             w: info.width as usize,
                             h: info.height as usize,
-                            pixels: rgb_to_pixels(&rgb),
+                            pixels: Pixels::Rgba(rgb_to_pixels(&rgb)),
                             decode_us: t.elapsed().as_micros() as u32,
                         }));
                     }
