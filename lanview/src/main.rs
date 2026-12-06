@@ -6,6 +6,7 @@
 #[cfg(target_os = "macos")]
 mod host;
 mod gui;
+mod update;
 mod viewer;
 
 use anyhow::Result;
@@ -15,6 +16,13 @@ const HOST_CMDS: &[&str] = &["run", "set-pin", "install", "uninstall", "check", 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("check-update") => {
+            match update::check()? {
+                Some(r) => println!("update available: {} ({})", r.version, r.page),
+                None => println!("up to date"),
+            }
+            Ok(())
+        }
         Some(c) if HOST_CMDS.contains(&c) => run_host(args),
         _ => gui::run(),
     }

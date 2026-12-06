@@ -2,7 +2,17 @@
 mod host_panel;
 
 use crate::viewer::ViewerPanel;
+use crate::update::{self, Release};
 use eframe::egui;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+enum Update {
+    None,
+    Available(Release),
+    Installing,
+    Failed(String),
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -16,6 +26,8 @@ struct App {
     #[cfg(target_os = "macos")]
     host: host_panel::HostPanel,
     viewer: ViewerPanel,
+    update: Arc<Mutex<Update>>,
+    update_hidden: bool,
 }
 
 impl App {
@@ -32,6 +44,18 @@ impl App {
             #[cfg(target_os = "macos")]
             host: host_panel::HostPanel::new(&cc.egui_ctx),
             viewer: ViewerPanel::new(&cc.egui_ctx),
+            update: {
+                let state = Arc::new(Mutex::new(Update::None));
+                let (s, ctx) = (state.clone(), cc.egui_ctx.clone());
+                std::thread::spawn(move || {
+                    if let Ok(Some(r)) = update::check() {
+                        *s.lock().unwrap() = Update::Available(r);
+                        ctx.request_repaint();
+                    }
+                });
+                state
+            },
+            update_hidden: false,
         }
     }
 }
@@ -39,6 +63,42 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let in_session = self.viewer.in_session() && self.tab == Tab::Client;
+        if !in_session && !self.update_hidden {
+            let cur = self.update.lock().unwrap().clone();
+            if !matches!(cur, Update::None) {
+                egui::Panel::top("update").show(ui, |ui| {
+                    ui.horizontal(|ui| match &cur {
+                        Update::Available(r) => {
+                            ui.label(format!("LanView {} is available.", r.version));
+                            if ui.button("Update now").clicked() {
+                                *self.update.lock().unwrap() = Update::Installing;
+                                let (s, r, ctx) = (self.update.clone(), r.clone(), ui.ctx().clone());
+                                std::thread::spawn(move || {
+                                    if let Err(e) = update::install(&r) {
+                                        *s.lock().unwrap() = Update::Failed(format!("{e:#}"));
+                                        ctx.request_repaint();
+                                    }
+                                });
+                            }
+                            if ui.button("Later").clicked() {
+                                self.update_hidden = true;
+                            }
+                        }
+                        Update::Installing => {
+                            ui.spinner();
+                            ui.label("Downloading and installing the update… (enter your password if asked)");
+                        }
+                        Update::Failed(e) => {
+                            ui.colored_label(egui::Color32::from_rgb(220, 140, 40), format!("Update failed: {e}"));
+                            if ui.button("Hide").clicked() {
+                                self.update_hidden = true;
+                            }
+                        }
+                        Update::None => {}
+                    });
+                });
+            }
+        }
         if !in_session {
             egui::Panel::top("tabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
