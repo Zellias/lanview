@@ -51,6 +51,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
             }
             Ok(())
         }
+        Some("bench-encode") => bench_encode(),
         Some("install") => install(),
         Some("uninstall") => uninstall(),
         Some("run") => run(),
@@ -106,6 +107,9 @@ pub fn serve(status: HostStatus) -> Result<()> {
         }
     };
     status.lock().unwrap().port = Some(port);
+    if !perm::accessibility_granted() {
+        perm::request_accessibility(); // shows macOS's own dialog once
+    }
     let _mdns = advertise(port).map_err(|e| eprintln!("mDNS advertise failed: {e}")).ok();
     eprintln!("lanview host '{}' listening on port {port}", hostname());
 
@@ -186,7 +190,15 @@ fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
     });
 
     let mut writer = session.writer;
+    if !perm::accessibility_granted() {
+        let _ = writer.send(&ServerMsg::Notice(
+            "Mac: Accessibility is not allowed for LanView, so mouse and keyboard are blocked. On the Mac: open LanView > This Mac (server) > step 3.".into(),
+        ));
+    }
     let result = stream_screen(&mut writer, &alive, &st);
+    if let Err(e) = &result {
+        let _ = writer.send(&ServerMsg::Notice(format!("Mac: {e:#}")));
+    }
     alive.store(false, Ordering::SeqCst);
     let _ = stream.shutdown(std::net::Shutdown::Both);
     {
@@ -228,18 +240,25 @@ impl Default for StreamSettings {
     }
 }
 
-fn make_encoder(w: usize, h: usize, st: &StreamSettings) -> Result<openh264::encoder::Encoder> {
+fn make_encoder(_w: usize, _h: usize, st: &StreamSettings) -> Result<openh264::encoder::Encoder> {
     use openh264::encoder::*;
+    // Quality mode keeps every frame (bitrate mode + frame skipping dropped ~60% of frames in motion).
+    // The "Mbit/s" slider picks how coarse the picture may get.
+    let max_qp = match st.bitrate_kbps.load(Ordering::Relaxed) {
+        20_000.. => 28,
+        8_000.. => 34,
+        4_000.. => 38,
+        _ => 42,
+    };
     let cfg = EncoderConfig::new()
         .usage_type(UsageType::ScreenContentRealTime)
-        .bitrate(BitRate::from_bps(st.bitrate_kbps.load(Ordering::Relaxed) * 1000))
-        .max_frame_rate(FrameRate::from_hz(st.fps.load(Ordering::Relaxed) as f32))
-        .rate_control_mode(RateControlMode::Bitrate)
-        .skip_frames(true)
+        .max_frame_rate(FrameRate::from_hz(60.0))
+        .rate_control_mode(RateControlMode::Quality)
+        .skip_frames(false)
+        .qp(QpRange::new(16, max_qp))
         .complexity(Complexity::Low)
         .intra_frame_period(IntraFramePeriod::from_num_frames(240))
         .num_threads(4);
-    let _ = (w, h);
     Ok(Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)?)
 }
 
@@ -260,15 +279,25 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &AtomicBool, st: &Str
     cap.start_capture();
 
     let mut last_sent = Instant::now() - Duration::from_secs(1);
+    let debug = std::env::var_os("LANVIEW_DEBUG").is_some();
+    let (mut stat_t, mut got, mut sent, mut bytes) = (Instant::now(), 0u32, 0u32, 0usize);
     let mut jpeg = Vec::with_capacity(512 * 1024);
     let result = (|| -> Result<()> {
         while alive.load(Ordering::SeqCst) {
             let frame = cap.get_next_frame().context("capture stopped")?;
+            got += 1;
+            let t_frame = Instant::now();
+            if debug && stat_t.elapsed() >= Duration::from_secs(5) {
+                let s = stat_t.elapsed().as_secs_f64();
+                eprintln!("[stats] captured {:.1} fps, sent {:.1} fps, {:.1} Mbit/s", got as f64 / s, sent as f64 / s, bytes as f64 * 8.0 / 1e6 / s);
+                (stat_t, got, sent, bytes) = (Instant::now(), 0, 0, 0);
+            }
             if !alive.load(Ordering::SeqCst) {
                 break;
             }
             let min_gap = Duration::from_micros(1_000_000 / fps.load(Ordering::Relaxed).max(1) as u64);
-            if last_sent.elapsed() < min_gap {
+            // 4 ms of slack: otherwise capture cadence (e.g. every 19 ms) aliases against the cap and halves the rate
+            if last_sent.elapsed() + Duration::from_millis(4) < min_gap {
                 continue; // drop frames above the requested fps
             }
             let Frame::BGRA(f) = frame else { continue };
@@ -307,6 +336,8 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &AtomicBool, st: &Str
                 if data.is_empty() {
                     continue;
                 }
+                bytes += data.len();
+                sent += 1;
                 writer.send(&ServerMsg::Video { width: w as u32, height: h as u32, keyframe, data })?;
             } else {
                 jpeg.clear();
@@ -314,7 +345,7 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &AtomicBool, st: &Str
                     .encode(&packed, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)?;
                 writer.send(&ServerMsg::Frame { width: w as u32, height: h as u32, jpeg: jpeg.clone() })?;
             }
-            last_sent = Instant::now();
+            last_sent = t_frame; // pace from when the frame arrived, not when encoding finished
         }
         Ok(())
     })();
@@ -327,6 +358,12 @@ const LABEL: &str = "local.lanview.host";
 fn plist_path() -> Result<std::path::PathBuf> {
     let home = std::env::var_os("HOME").context("HOME")?;
     Ok(std::path::PathBuf::from(home).join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+}
+
+/// True if the login item exists AND launches this very executable (not a stale copy).
+pub fn autostart_current() -> bool {
+    let (Ok(p), Ok(exe)) = (plist_path(), std::env::current_exe()) else { return false };
+    std::fs::read_to_string(p).map(|t| t.contains(&exe.to_string_lossy().to_string())).unwrap_or(false)
 }
 
 pub fn autostart_enabled() -> bool {
@@ -393,5 +430,52 @@ fn uninstall() -> Result<()> {
     let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{uid}"), p.to_str().unwrap()]).status();
     let _ = std::fs::remove_file(&p);
     println!("Service removed.");
+    Ok(())
+}
+
+/// Synthetic 1080p motion through the encoder with different settings: `lanview bench-encode`.
+fn bench_encode() -> Result<()> {
+    use openh264::encoder::*;
+    let (w, h) = (1920usize, 1080usize);
+    let frame = |t: usize| -> Vec<u8> {
+        let mut v = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let bx = (x + t * 24) % 512;
+                let by = (y + t * 9) % 512;
+                v[i] = ((bx ^ by) & 255) as u8;
+                v[i + 1] = ((bx * 3 + t) & 255) as u8;
+                v[i + 2] = ((by * 2) & 255) as u8;
+            }
+        }
+        v
+    };
+    let frames: Vec<Vec<u8>> = (0..60).map(frame).collect();
+    let configs: Vec<(&str, EncoderConfig)> = vec![
+        ("bitrate 8M + skip", EncoderConfig::new().usage_type(UsageType::ScreenContentRealTime).bitrate(BitRate::from_bps(8_000_000)).max_frame_rate(FrameRate::from_hz(30.0)).rate_control_mode(RateControlMode::Bitrate).skip_frames(true).complexity(Complexity::Low).num_threads(4)),
+        ("bitrate 20M no-skip", EncoderConfig::new().usage_type(UsageType::ScreenContentRealTime).bitrate(BitRate::from_bps(20_000_000)).max_frame_rate(FrameRate::from_hz(60.0)).rate_control_mode(RateControlMode::Bitrate).skip_frames(false).complexity(Complexity::Low).num_threads(4)),
+        ("quality qp18-34", EncoderConfig::new().usage_type(UsageType::ScreenContentRealTime).max_frame_rate(FrameRate::from_hz(60.0)).rate_control_mode(RateControlMode::Quality).skip_frames(false).qp(QpRange::new(18, 34)).complexity(Complexity::Low).num_threads(4)),
+    ];
+    for (name, cfg) in configs {
+        let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)?;
+        let (mut conv, mut encode, mut out, mut bytes) = (0.0, 0.0, 0, 0usize);
+        for f in &frames {
+            let t = Instant::now();
+            let yuv = openh264::formats::YUVBuffer::from_rgb8_source(openh264::formats::BgraSliceU8::new(f, (w, h)));
+            conv += t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let bits = enc.encode(&yuv)?;
+            let d = bits.to_vec();
+            encode += t.elapsed().as_secs_f64();
+            if !d.is_empty() {
+                out += 1;
+                bytes += d.len();
+            }
+        }
+        let n = frames.len() as f64;
+        println!("{name:22} convert {:.1} ms  encode {:.1} ms  => max {:.0} fps | frames kept {out}/{} | {:.1} Mbit/s@30fps",
+            conv / n * 1000.0, encode / n * 1000.0, 1.0 / ((conv + encode) / n), frames.len(), bytes as f64 * 8.0 / 1e6 / (n / 30.0));
+    }
     Ok(())
 }

@@ -12,6 +12,7 @@ pub struct HostPanel {
     screen_ok: bool,
     ax_ok: bool,
     autostart: bool,
+    autostart_stale: bool,
     paired: usize,
     last_poll: Instant,
 }
@@ -41,6 +42,7 @@ impl HostPanel {
             screen_ok: false,
             ax_ok: false,
             autostart: false,
+            autostart_stale: false,
             paired: 0,
             last_poll: Instant::now() - Duration::from_secs(10),
         };
@@ -53,6 +55,7 @@ impl HostPanel {
         self.screen_ok = perm::screen_recording_granted();
         self.ax_ok = perm::accessibility_granted();
         self.autostart = host::autostart_enabled();
+        self.autostart_stale = self.autostart && !host::autostart_current();
         self.paired = keys::load_host_tokens().len();
         self.last_poll = Instant::now();
     }
@@ -105,7 +108,18 @@ impl HostPanel {
         });
 
         // 4 — autostart
-        step(ui, 4, "Start automatically when the Mac turns on", self.autostart, |ui| {
+        step(ui, 4, "Start automatically when the Mac turns on", self.autostart && !self.autostart_stale, |ui| {
+            if self.autostart_stale {
+                ui.colored_label(WARN, "The login item runs an old copy of LanView, which can't get permissions. Fix it:");
+                if ui.button("Update login item").clicked() {
+                    self.msg = Some(match host::enable_autostart() {
+                        Ok(()) => (true, "Login item updated. Now allow steps 2 and 3 for LanView.".into()),
+                        Err(e) => (false, e.to_string()),
+                    });
+                    self.poll();
+                }
+                return;
+            }
             let label = if self.autostart { "Turn off" } else { "Turn on" };
             if ui.button(label).clicked() {
                 let r = if self.autostart { host::disable_autostart() } else { host::enable_autostart() };

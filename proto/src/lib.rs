@@ -38,6 +38,8 @@ pub enum ServerMsg {
     Video { width: u32, height: u32, keyframe: bool, data: Vec<u8> },
     /// Sent once after a PIN pairing: the viewer must store this and use it next time.
     NewToken { id: [u8; 16], token: [u8; 32] },
+    /// A human-readable problem on the Mac (e.g. missing permission) to show in the viewer.
+    Notice(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

@@ -1696,9 +1696,10 @@ dependencies = [
 
 [[package]]
 name = "lanview"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
+ "core-foundation 0.10.1",
  "core-graphics 0.25.0",
  "eframe",
  "jpeg-encoder",

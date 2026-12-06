@@ -24,6 +24,7 @@ pub enum Event {
     /// The saved pairing is gone/invalid: the user must enter the PIN again.
     NeedPin,
     Paired,
+    Notice(String),
 }
 
 #[derive(Clone, Debug)]
@@ -62,7 +63,7 @@ pub struct StreamPrefs {
 
 impl StreamPrefs {
     pub fn message(self) -> ClientMsg {
-        ClientMsg::Settings { h264: self.h264, quality: 75, fps: 30, bitrate_kbps: self.bitrate_kbps }
+        ClientMsg::Settings { h264: self.h264, quality: 75, fps: 60, bitrate_kbps: self.bitrate_kbps }
     }
 }
 
@@ -185,6 +186,7 @@ fn connect_once(
                     keys::save_viewer_token(&target.name, id, token)?;
                     emit(Event::Paired);
                 }
+                ServerMsg::Notice(m) => emit(Event::Notice(m)),
                 ServerMsg::Video { keyframe, data, .. } => {
                     if need_key && !keyframe {
                         continue;

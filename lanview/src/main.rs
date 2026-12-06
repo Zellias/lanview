@@ -11,11 +11,12 @@ mod viewer;
 
 use anyhow::Result;
 
-const HOST_CMDS: &[&str] = &["run", "set-pin", "install", "uninstall", "check", "forget-devices"];
+const HOST_CMDS: &[&str] = &["run", "set-pin", "install", "uninstall", "check", "forget-devices", "bench-encode"];
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("probe") => viewer::probe(&args[1..]),
         Some("check-update") => {
             match update::check()? {
                 Some(r) => println!("update available: {} ({})", r.version, r.page),

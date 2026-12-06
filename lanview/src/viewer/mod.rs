@@ -16,6 +16,7 @@ struct Shared {
     status: Mutex<String>,
     need_pin: AtomicBool,
     paired: AtomicBool,
+    notice: Mutex<Option<String>>,
 }
 
 struct Active {
@@ -87,6 +88,7 @@ impl ViewerPanel {
         shared.need_pin.store(false, Ordering::SeqCst);
         shared.paired.store(false, Ordering::SeqCst);
         *shared.frame.lock().unwrap() = None;
+        *shared.notice.lock().unwrap() = None;
         let c = ctx.clone();
         let (ctl2, prefs) = (ctl.clone(), self.prefs());
         std::thread::spawn(move || {
@@ -99,6 +101,7 @@ impl ViewerPanel {
                     net::Event::Status(s) => *shared.status.lock().unwrap() = s,
                     net::Event::NeedPin => shared.need_pin.store(true, Ordering::SeqCst),
                     net::Event::Paired => shared.paired.store(true, Ordering::SeqCst),
+                    net::Event::Notice(m) => *shared.notice.lock().unwrap() = Some(m),
                 }
                 c.request_repaint();
             });
@@ -243,6 +246,9 @@ impl ViewerPanel {
                 ui.label(format!("{name} – {status}"));
             });
             ui.label(RichText::new("Ctrl+Alt+F fullscreen · Ctrl+Alt+Q disconnect").small().weak());
+            if let Some(n) = self.shared.notice.lock().unwrap().clone() {
+                ui.colored_label(Color32::from_rgb(230, 150, 40), n);
+            }
         }
         if self.active.is_none() {
             return;
@@ -414,4 +420,33 @@ impl ViewerPanel {
         self.send(ClientMsg::Key { evdev, down: true });
         self.send(ClientMsg::Key { evdev, down: false });
     }
+}
+
+/// Headless check: `lanview probe 192.168.1.20 [--pin 123456]` prints the received frame rate for 8 seconds.
+pub fn probe(args: &[String]) -> anyhow::Result<()> {
+    let addr = args.first().cloned();
+    let pin = args.iter().position(|a| a == "--pin").and_then(|i| args.get(i + 1)).cloned();
+    let (tx, rx) = mpsc::channel::<ClientMsg>();
+    let (etx, erx) = mpsc::channel();
+    let ctl = Arc::new(net::Control::default());
+    let c2 = ctl.clone();
+    let prefs = net::StreamPrefs { h264: std::env::var_os("LANVIEW_JPEG").is_none(), bitrate_kbps: 8000 };
+    std::thread::spawn(move || net::run(net::Dest::Arg(addr), pin, prefs, rx, c2, move |e| { let _ = etx.send(e); }));
+    let _keep = tx;
+    let (mut n, mut first, mut t0) = (0u32, true, std::time::Instant::now());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < end {
+        match erx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(net::Event::Frame(f)) => {
+                if first { first = false; t0 = std::time::Instant::now(); println!("first frame {}x{}", f.w, f.h); } else { n += 1; }
+            }
+            Ok(net::Event::Notice(m)) => println!("notice: {m}"),
+            Ok(net::Event::NeedPin) => { println!("PIN needed"); break; }
+            Ok(net::Event::Status(s)) => eprintln!("status: {s}"),
+            _ => {}
+        }
+    }
+    ctl.disconnect();
+    println!("received {:.1} fps", n as f64 / t0.elapsed().as_secs_f64());
+    Ok(())
 }
