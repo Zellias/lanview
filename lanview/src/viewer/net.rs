@@ -16,6 +16,7 @@ pub struct Frame {
     pub w: usize,
     pub h: usize,
     pub rgba: Vec<u8>,
+    pub decode_us: u32,
 }
 
 pub enum Event {
@@ -128,7 +129,7 @@ fn connect_once(
     rx: &Arc<Mutex<Receiver<ClientMsg>>>,
     ctl: &Arc<Control>,
     prefs: StreamPrefs,
-    emit: &dyn Fn(Event),
+    emit: &(dyn Fn(Event) + Sync),
 ) -> Result<bool> {
     emit(Event::Status(format!("Connecting to {}…", target.name)));
     let stream = TcpStream::connect_timeout(&target.addr, Duration::from_secs(5))?;
@@ -178,47 +179,110 @@ fn connect_once(
     });
 
     let notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut h264 = openh264::decoder::Decoder::new()?;
-    let mut need_key = true;
-    let result = (|| -> Result<()> {
-        loop {
-            match session.reader.recv::<ServerMsg>()? {
-                ServerMsg::NewToken { id, token } => {
-                    keys::save_viewer_token(&target.name, id, token)?;
-                    emit(Event::Paired);
-                }
-                ServerMsg::Notice(m) => {
-                    *notice.lock().unwrap() = Some(m.clone());
-                    emit(Event::Notice(m))
-                }
-                ServerMsg::Video { keyframe, data, .. } => {
-                    if need_key && !keyframe {
-                        continue;
+
+    // Receiving and decoding run on separate threads so a slow decode never stalls the socket.
+    // The queue is bounded: if decoding falls behind we drop it all and ask for a fresh keyframe
+    // (bounded latency instead of an ever-growing lag).
+    #[derive(Default)]
+    struct Queue {
+        items: std::collections::VecDeque<ServerMsg>,
+        closed: bool,
+        resync: bool,
+    }
+    let q: Arc<(Mutex<Queue>, std::sync::Condvar)> = Arc::new(Default::default());
+
+    let result = std::thread::scope(|scope| {
+        let decoder = scope.spawn(|| -> Result<()> {
+            let mut h264 = openh264::decoder::Decoder::new()?;
+            let mut need_key = true;
+            loop {
+                let msg = {
+                    let (m, cv) = &*q;
+                    let mut g = m.lock().unwrap();
+                    while g.items.is_empty() && !g.closed {
+                        g = cv.wait(g).unwrap();
                     }
-                    match h264.decode(&data) {
-                        Ok(Some(yuv)) => {
-                            need_key = false;
-                            let (w, h) = yuv.dimensions();
-                            let mut rgba = vec![0u8; w * h * 4];
-                            yuv.write_rgba8(&mut rgba);
-                            emit(Event::Frame(Frame { w, h, rgba }));
+                    if g.resync {
+                        g.resync = false;
+                        need_key = true;
+                    }
+                    match g.items.pop_front() {
+                        Some(m) => m,
+                        None => return Ok(()), // closed and drained
+                    }
+                };
+                let t = std::time::Instant::now();
+                match msg {
+                    ServerMsg::Video { keyframe, data, .. } => {
+                        if need_key && !keyframe {
+                            continue;
                         }
-                        Ok(None) => {}
-                        Err(_) => {
-                            need_key = true;
-                            writer.lock().unwrap().send(&ClientMsg::RequestKeyframe)?;
+                        match h264.decode(&data) {
+                            Ok(Some(yuv)) => {
+                                need_key = false;
+                                let (w, h) = yuv.dimensions();
+                                let mut rgba = vec![0u8; w * h * 4];
+                                yuv.write_rgba8(&mut rgba);
+                                emit(Event::Frame(Frame { w, h, rgba, decode_us: t.elapsed().as_micros() as u32 }));
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                need_key = true;
+                                writer.lock().unwrap().send(&ClientMsg::RequestKeyframe)?;
+                            }
                         }
                     }
-                }
-                ServerMsg::Frame { jpeg, .. } => {
-                    let mut dec = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(&jpeg));
-                    let rgb = dec.decode().map_err(|e| anyhow::anyhow!("jpeg: {e:?}"))?;
-                    let info = dec.info().context("no jpeg info")?;
-                    emit(Event::Frame(Frame { w: info.width as usize, h: info.height as usize, rgba: rgb_to_rgba(&rgb) }));
+                    ServerMsg::Frame { jpeg, .. } => {
+                        let mut dec = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(&jpeg));
+                        let rgb = dec.decode().map_err(|e| anyhow::anyhow!("jpeg: {e:?}"))?;
+                        let info = dec.info().context("no jpeg info")?;
+                        emit(Event::Frame(Frame {
+                            w: info.width as usize,
+                            h: info.height as usize,
+                            rgba: rgb_to_rgba(&rgb),
+                            decode_us: t.elapsed().as_micros() as u32,
+                        }));
+                    }
+                    _ => {}
                 }
             }
+        });
+
+        let recv_result = (|| -> Result<()> {
+            loop {
+                match session.reader.recv::<ServerMsg>()? {
+                    ServerMsg::NewToken { id, token } => {
+                        keys::save_viewer_token(&target.name, id, token)?;
+                        emit(Event::Paired);
+                    }
+                    ServerMsg::Notice(m) => {
+                        *notice.lock().unwrap() = Some(m.clone());
+                        emit(Event::Notice(m))
+                    }
+                    video => {
+                        let (m, cv) = &*q;
+                        let mut g = m.lock().unwrap();
+                        if g.items.len() >= 6 {
+                            g.items.clear();
+                            g.resync = true;
+                            drop(g);
+                            writer.lock().unwrap().send(&ClientMsg::RequestKeyframe)?;
+                            g = m.lock().unwrap();
+                        }
+                        g.items.push_back(video);
+                        cv.notify_one();
+                    }
+                }
+            }
+        })();
+        {
+            let (m, cv) = &*q;
+            m.lock().unwrap().closed = true;
+            cv.notify_all();
         }
-    })();
+        let dec_result = decoder.join().unwrap_or_else(|_| Err(anyhow::anyhow!("decoder crashed")));
+        recv_result.and(dec_result)
+    });
     done.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = wt.join();
@@ -236,7 +300,7 @@ pub fn run(
     prefs: StreamPrefs,
     rx: Receiver<ClientMsg>,
     ctl: Arc<Control>,
-    emit: impl Fn(Event) + Send + 'static,
+    emit: impl Fn(Event) + Send + Sync + 'static,
 ) {
     let rx = Arc::new(Mutex::new(rx));
     let (mut target, arg) = match dest {

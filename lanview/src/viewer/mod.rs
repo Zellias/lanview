@@ -17,6 +17,8 @@ struct Shared {
     need_pin: AtomicBool,
     paired: AtomicBool,
     notice: Mutex<Option<String>>,
+    decoded: AtomicU64,
+    decode_us: AtomicU64,
 }
 
 struct Active {
@@ -45,6 +47,9 @@ pub struct ViewerPanel {
     last_pos: (f32, f32),
     fullscreen: bool,
     pending_target: Option<net::Dest>,
+    stats: (std::time::Instant, u64, u64, u64, u32), // window start, decoded, decode_us, shown, shown count
+    stats_text: String,
+    shown: u64,
 }
 
 impl ViewerPanel {
@@ -70,6 +75,9 @@ impl ViewerPanel {
             last_pos: (-1.0, -1.0),
             fullscreen: false,
             pending_target: None,
+            stats: (std::time::Instant::now(), 0, 0, 0, 0),
+            stats_text: String::new(),
+            shown: 0,
         }
     }
 
@@ -95,6 +103,8 @@ impl ViewerPanel {
             net::run(dest, pin, prefs, rx, ctl2, move |e| {
                 match e {
                     net::Event::Frame(f) => {
+                        shared.decoded.fetch_add(1, Ordering::Relaxed);
+                        shared.decode_us.fetch_add(f.decode_us as u64, Ordering::Relaxed);
                         *shared.frame.lock().unwrap() = Some(f);
                         shared.seq.fetch_add(1, Ordering::SeqCst);
                     }
@@ -244,6 +254,7 @@ impl ViewerPanel {
                 ui.checkbox(&mut self.natural_scroll, "Reverse scroll");
                 ui.separator();
                 ui.label(format!("{name} – {status}"));
+                ui.label(RichText::new(&self.stats_text).small().weak());
             });
             ui.label(RichText::new("Ctrl+Alt+F fullscreen · Ctrl+Alt+Q disconnect").small().weak());
             if let Some(n) = self.shared.notice.lock().unwrap().clone() {
@@ -254,12 +265,29 @@ impl ViewerPanel {
             return;
         }
 
+        // stats once per second: frames decoded (= what the Mac sent us), frames drawn, decode cost
+        if self.stats.0.elapsed().as_secs_f64() >= 1.0 {
+            let secs = self.stats.0.elapsed().as_secs_f64();
+            let dec = self.shared.decoded.load(Ordering::Relaxed);
+            let dus = self.shared.decode_us.load(Ordering::Relaxed);
+            let (d_frames, d_us) = (dec - self.stats.1, dus - self.stats.2);
+            self.stats_text = format!(
+                "{:.0} fps received · {:.0} fps shown · decode {:.1} ms",
+                d_frames as f64 / secs,
+                (self.shown - self.stats.3) as f64 / secs,
+                d_us as f64 / 1000.0 / d_frames.max(1) as f64
+            );
+            self.stats = (std::time::Instant::now(), dec, dus, self.shown, 0);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+
         // upload newest frame
         let seq = self.shared.seq.load(Ordering::SeqCst);
         if seq != self.seen_seq {
             self.seen_seq = seq;
             if let Some(f) = self.shared.frame.lock().unwrap().take() {
-                let img = egui::ColorImage::from_rgba_unmultiplied([f.w, f.h], &f.rgba);
+                self.shown += 1;
+                let img = egui::ColorImage::from_rgba_premultiplied([f.w, f.h], &f.rgba); // alpha is always 255: skips the per-pixel multiply
                 match &mut self.texture {
                     Some(t) => t.set(img, TextureOptions::LINEAR),
                     None => self.texture = Some(ctx.load_texture("remote", img, TextureOptions::LINEAR)),

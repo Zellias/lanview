@@ -37,8 +37,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-# ad-hoc signature (no Apple developer account needed; macOS ties permissions to it)
-codesign --force --deep --sign - "$APP"
+# Ad-hoc signature (no Apple developer account needed) with a requirement based on the bundle id only.
+# The default ad-hoc requirement is the binary's hash, which changes on every build and makes macOS
+# forget the Screen Recording / Accessibility permissions after each update.
+codesign --force --deep --sign - --identifier local.lanview.app \
+  -r='designated => identifier "local.lanview.app"' "$APP"
 
 # disk image with an Applications shortcut
 STAGE=$(mktemp -d) && cp -R "$APP" "$STAGE/" && ln -s /Applications "$STAGE/Applications"
