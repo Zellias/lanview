@@ -1,0 +1,417 @@
+mod keys;
+pub mod net;
+
+use eframe::egui::{self, Color32, Key, RichText, Sense, TextureHandle, TextureOptions};
+use proto::{Button, ClientMsg, keys as pkeys};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
+};
+
+#[derive(Default)]
+struct Shared {
+    frame: Mutex<Option<net::Frame>>,
+    seq: AtomicU64,
+    status: Mutex<String>,
+    need_pin: AtomicBool,
+    paired: AtomicBool,
+}
+
+struct Active {
+    ctl: Arc<net::Control>,
+    tx: mpsc::Sender<ClientMsg>,
+    name: String,
+}
+
+pub struct ViewerPanel {
+    hosts: Arc<Mutex<Vec<net::Target>>>,
+    shared: Arc<Shared>,
+    active: Option<Active>,
+    manual: String,
+    pin: String,
+    message: Option<String>,
+    texture: Option<TextureHandle>,
+    seen_seq: u64,
+    // prefs
+    h264: bool,
+    bitrate_mbps: u32,
+    ctrl_as_cmd: bool,
+    natural_scroll: bool,
+    // input state
+    prev_mods: egui::Modifiers,
+    pressed_mods: Vec<u16>,
+    last_pos: (f32, f32),
+    fullscreen: bool,
+    pending_target: Option<net::Dest>,
+}
+
+impl ViewerPanel {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let hosts = Arc::new(Mutex::new(vec![]));
+        let c = ctx.clone();
+        net::browse(hosts.clone(), move || c.request_repaint());
+        Self {
+            hosts,
+            shared: Arc::new(Shared::default()),
+            active: None,
+            manual: String::new(),
+            pin: String::new(),
+            message: None,
+            texture: None,
+            seen_seq: 0,
+            h264: true,
+            bitrate_mbps: 8,
+            ctrl_as_cmd: !cfg!(target_os = "macos"),
+            natural_scroll: false,
+            prev_mods: Default::default(),
+            pressed_mods: vec![],
+            last_pos: (-1.0, -1.0),
+            fullscreen: false,
+            pending_target: None,
+        }
+    }
+
+    pub fn in_session(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn prefs(&self) -> net::StreamPrefs {
+        net::StreamPrefs { h264: self.h264, bitrate_kbps: self.bitrate_mbps * 1000 }
+    }
+
+    fn connect(&mut self, ctx: &egui::Context, dest: net::Dest, name: String, pin: Option<String>) {
+        let ctl = Arc::new(net::Control::default());
+        let (tx, rx) = mpsc::channel();
+        let shared = self.shared.clone();
+        shared.need_pin.store(false, Ordering::SeqCst);
+        shared.paired.store(false, Ordering::SeqCst);
+        *shared.frame.lock().unwrap() = None;
+        let c = ctx.clone();
+        let (ctl2, prefs) = (ctl.clone(), self.prefs());
+        std::thread::spawn(move || {
+            net::run(dest, pin, prefs, rx, ctl2, move |e| {
+                match e {
+                    net::Event::Frame(f) => {
+                        *shared.frame.lock().unwrap() = Some(f);
+                        shared.seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                    net::Event::Status(s) => *shared.status.lock().unwrap() = s,
+                    net::Event::NeedPin => shared.need_pin.store(true, Ordering::SeqCst),
+                    net::Event::Paired => shared.paired.store(true, Ordering::SeqCst),
+                }
+                c.request_repaint();
+            });
+        });
+        self.active = Some(Active { ctl, tx, name });
+        self.message = None;
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(a) = self.active.take() {
+            a.ctl.disconnect();
+        }
+        self.release_mods();
+        self.texture = None;
+        self.fullscreen = false;
+    }
+
+    fn release_mods(&mut self) {
+        self.pressed_mods.clear();
+        self.prev_mods = Default::default();
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if self.shared.need_pin.swap(false, Ordering::SeqCst) {
+            self.disconnect();
+            self.message = Some("This Mac doesn't know this laptop yet (or the pairing was reset). Enter the 6-digit PIN.".into());
+        }
+        if self.active.is_some() {
+            self.session_ui(ui, &ctx);
+        } else {
+            self.connect_ui(ui, &ctx);
+        }
+        if let Some(dest) = self.pending_target.take() {
+            let name = match &dest {
+                net::Dest::Target(t) => t.name.clone(),
+                net::Dest::Arg(a) => a.clone().unwrap_or_default(),
+            };
+            let pin = (self.pin.len() == 6).then(|| self.pin.clone());
+            self.connect(&ctx, dest, name, pin);
+        }
+    }
+
+    // ---------------------------------------------------------------- connect screen
+
+    fn connect_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        ui.heading("Connect to your Mac");
+        ui.label("See and control your Mac mini from this computer, over your home network.");
+        ui.add_space(8.0);
+
+        ui.group(|ui| {
+            ui.label(RichText::new("What to do").strong());
+            ui.label("1.  On the Mac, open LanView > \"This Mac (server)\" and finish its checklist.");
+            ui.label("2.  Both computers must be on the same Wi-Fi / network.");
+            ui.label("3.  Pick the Mac below (or type its IP) and press Connect.");
+            ui.label("4.  The first time only, enter the 6-digit PIN you set on the Mac. After that it connects without a PIN.");
+        });
+        ui.add_space(8.0);
+
+        if let Some(m) = &self.message {
+            ui.colored_label(Color32::from_rgb(220, 140, 40), m);
+            ui.add_space(4.0);
+        }
+
+        ui.label(RichText::new("Macs found on this network").strong());
+        let hosts = self.hosts.lock().unwrap().clone();
+        if hosts.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching… (make sure LanView is running on the Mac)");
+            });
+        }
+        let mut clicked: Option<net::Target> = None;
+        for t in &hosts {
+            let paired = pkeys::load_viewer_token(&t.name).is_some();
+            ui.horizontal(|ui| {
+                ui.label(format!("{}  ({})", t.name, t.addr.ip()));
+                if paired {
+                    ui.colored_label(Color32::from_rgb(60, 170, 90), "paired");
+                }
+                if ui.button("Connect").clicked() {
+                    clicked = Some(t.clone());
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Or type an address:");
+            ui.add(egui::TextEdit::singleline(&mut self.manual).hint_text("192.168.1.20").desired_width(160.0));
+            if ui.button("Connect").clicked() && !self.manual.trim().is_empty() {
+                self.pending_target = Some(net::Dest::Arg(Some(self.manual.trim().to_string())));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("PIN (first time only):");
+            ui.add(egui::TextEdit::singleline(&mut self.pin).password(true).char_limit(6).desired_width(80.0));
+            self.pin.retain(|c| c.is_ascii_digit());
+        });
+        if let Some(t) = clicked {
+            self.pending_target = Some(net::Dest::Target(t));
+        }
+
+        ui.add_space(10.0);
+        ui.collapsing("Settings", |ui| {
+            ui.checkbox(&mut self.h264, "H.264 video (smooth, low bandwidth)");
+            ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=40).text("max Mbit/s"));
+            ui.checkbox(&mut self.ctrl_as_cmd, "Use Ctrl as Cmd on the Mac (Ctrl+C = copy)");
+            ui.checkbox(&mut self.natural_scroll, "Reverse scroll direction");
+        });
+    }
+
+    // ---------------------------------------------------------------- session screen
+
+    fn session_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (name, status) = (
+            self.active.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+            self.shared.status.lock().unwrap().clone(),
+        );
+
+        if !self.fullscreen {
+            ui.horizontal(|ui| {
+                if ui.button("Disconnect").clicked() {
+                    self.disconnect();
+                    return;
+                }
+                if ui.button("Fullscreen").clicked() {
+                    self.fullscreen = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                }
+                let mut changed = false;
+                changed |= ui.checkbox(&mut self.h264, "H.264").changed();
+                changed |= ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=40).text("Mbit/s")).changed();
+                if changed {
+                    if let Some(a) = &self.active {
+                        let _ = a.tx.send(self.prefs().message());
+                    }
+                }
+                ui.checkbox(&mut self.ctrl_as_cmd, "Ctrl = Cmd");
+                ui.checkbox(&mut self.natural_scroll, "Reverse scroll");
+                ui.separator();
+                ui.label(format!("{name} – {status}"));
+            });
+            ui.label(RichText::new("Ctrl+Alt+F fullscreen · Ctrl+Alt+Q disconnect").small().weak());
+        }
+        if self.active.is_none() {
+            return;
+        }
+
+        // upload newest frame
+        let seq = self.shared.seq.load(Ordering::SeqCst);
+        if seq != self.seen_seq {
+            self.seen_seq = seq;
+            if let Some(f) = self.shared.frame.lock().unwrap().take() {
+                let img = egui::ColorImage::from_rgba_unmultiplied([f.w, f.h], &f.rgba);
+                match &mut self.texture {
+                    Some(t) => t.set(img, TextureOptions::LINEAR),
+                    None => self.texture = Some(ctx.load_texture("remote", img, TextureOptions::LINEAR)),
+                }
+            }
+        }
+
+        let avail = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+        let Some(tex) = &self.texture else {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{status}\nWaiting for the first picture…"),
+                egui::FontId::proportional(18.0),
+                Color32::GRAY,
+            );
+            return;
+        };
+        let ts = tex.resolution_vec2();
+        let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
+        let img_rect = egui::Rect::from_center_size(rect.center(), ts * scale);
+        ui.painter().image(
+            tex.id(),
+            img_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // keep keyboard focus here and stop egui from using Tab/arrows/Esc for navigation
+        resp.request_focus();
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+            )
+        });
+        if resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        self.forward_input(ctx, img_rect);
+    }
+
+    fn send(&self, m: ClientMsg) {
+        if let Some(a) = &self.active {
+            let _ = a.tx.send(m);
+        }
+    }
+
+    fn mod_code(&self, base: u16) -> u16 {
+        if base == keys::EV_CTRL && self.ctrl_as_cmd { keys::EV_CMD } else { base }
+    }
+
+    fn forward_input(&mut self, ctx: &egui::Context, img: egui::Rect) {
+        let (events, mods, focused) = ctx.input(|i| (i.events.clone(), i.modifiers, i.focused));
+        if !focused {
+            // window lost focus: release everything so nothing stays stuck on the Mac
+            for code in std::mem::take(&mut self.pressed_mods) {
+                self.send(ClientMsg::Key { evdev: code, down: false });
+            }
+            self.prev_mods = Default::default();
+            return;
+        }
+
+        // local hotkeys (never forwarded)
+        if mods.ctrl && mods.alt {
+            if ctx.input(|i| i.key_pressed(Key::Q)) {
+                self.disconnect();
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(Key::F)) {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                return;
+            }
+        }
+
+        // modifier keys: egui only gives us their state, so diff it
+        let want = [
+            (mods.shift, keys::EV_SHIFT),
+            (mods.ctrl, self.mod_code(keys::EV_CTRL)),
+            (mods.alt, keys::EV_ALT),
+        ];
+        let had = [
+            (self.prev_mods.shift, keys::EV_SHIFT),
+            (self.prev_mods.ctrl, self.mod_code(keys::EV_CTRL)),
+            (self.prev_mods.alt, keys::EV_ALT),
+        ];
+        for ((now, code), (before, _)) in want.iter().zip(had.iter()) {
+            if now != before {
+                self.send(ClientMsg::Key { evdev: *code, down: *now });
+                if *now {
+                    self.pressed_mods.push(*code);
+                } else {
+                    self.pressed_mods.retain(|c| c != code);
+                }
+            }
+        }
+        if mods.mac_cmd != self.prev_mods.mac_cmd {
+            self.send(ClientMsg::Key { evdev: keys::EV_CMD, down: mods.mac_cmd });
+        }
+        self.prev_mods = mods;
+
+        let norm = |p: egui::Pos2| {
+            (
+                ((p.x - img.min.x) / img.width()).clamp(0.0, 1.0),
+                ((p.y - img.min.y) / img.height()).clamp(0.0, 1.0),
+            )
+        };
+        for ev in events {
+            match ev {
+                egui::Event::PointerMoved(p) => {
+                    let n = norm(p);
+                    if n != self.last_pos {
+                        self.last_pos = n;
+                        self.send(ClientMsg::MouseMove { x: n.0, y: n.1 });
+                    }
+                }
+                egui::Event::PointerButton { pos, button, pressed, .. } => {
+                    if pressed && !img.contains(pos) {
+                        continue;
+                    }
+                    let b = match button {
+                        egui::PointerButton::Primary => Button::Left,
+                        egui::PointerButton::Secondary => Button::Right,
+                        egui::PointerButton::Middle => Button::Middle,
+                        _ => continue,
+                    };
+                    let n = norm(pos);
+                    self.send(ClientMsg::MouseMove { x: n.0, y: n.1 });
+                    self.send(ClientMsg::MouseButton { button: b, down: pressed });
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let k = match unit {
+                        egui::MouseWheelUnit::Line => 40.0,
+                        egui::MouseWheelUnit::Page => 400.0,
+                        egui::MouseWheelUnit::Point => 1.0,
+                    };
+                    let s = if self.natural_scroll { -k } else { k };
+                    self.send(ClientMsg::Scroll { dx: delta.x * s, dy: delta.y * s });
+                }
+                egui::Event::Key { key, physical_key, pressed, .. } => {
+                    if let Some(code) = keys::to_evdev(physical_key.unwrap_or(key)) {
+                        self.send(ClientMsg::Key { evdev: code, down: pressed });
+                    }
+                }
+                // egui turns Ctrl+C/X/V into these instead of key events
+                egui::Event::Copy => self.tap(46),
+                egui::Event::Cut => self.tap(45),
+                egui::Event::Paste(_) => self.tap(47),
+                _ => {}
+            }
+        }
+    }
+
+    fn tap(&self, evdev: u16) {
+        self.send(ClientMsg::Key { evdev, down: true });
+        self.send(ClientMsg::Key { evdev, down: false });
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "lanview"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+proto = { path = "../proto" }
+mdns-sd = "0.22.1"
+zune-jpeg = "0.5.15"
+zune-core = "0.5.4"
+openh264 = "0.9.10"
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+scap = "0.0.8"
+jpeg-encoder = "0.7.1"
+core-graphics = { version = "0.25.0", features = ["highsierra"] }
+libc = "0.2"
