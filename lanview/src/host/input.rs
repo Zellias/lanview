@@ -115,7 +115,7 @@ impl Injector {
                     ev.post(CGEventTapLocation::HID);
                 }
             }
-            ClientMsg::Settings { .. } | ClientMsg::RequestKeyframe | ClientMsg::Caps { .. } => {}
+            ClientMsg::Settings { .. } | ClientMsg::RequestKeyframe | ClientMsg::Caps { .. } | ClientMsg::Audio(_) => {}
         }
     }
 

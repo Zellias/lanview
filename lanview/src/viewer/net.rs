@@ -80,6 +80,7 @@ pub struct StreamPrefs {
     pub h264: bool,
     pub bitrate_kbps: u32,
     pub remote_cursor: bool,
+    pub audio: bool,
 }
 
 impl StreamPrefs {
@@ -183,6 +184,7 @@ fn connect_once(
     let wt = std::thread::spawn(move || {
         let _ = writer_w.lock().unwrap().send(&prefs.message());
         let _ = writer_w.lock().unwrap().send(&ClientMsg::Caps { ping: true });
+        let _ = writer_w.lock().unwrap().send(&ClientMsg::Audio(prefs.audio));
         let rx = rx_w.lock().unwrap();
         while !done_w.load(Ordering::SeqCst) {
             match rx.recv_timeout(Duration::from_millis(200)) {
@@ -276,6 +278,8 @@ fn connect_once(
 
         let recv_result = (|| -> Result<()> {
             let mut last_resync = std::time::Instant::now() - Duration::from_secs(10);
+            // opened on the first audio chunk, so a laptop without speakers never fails the session
+            let (mut player, mut audio_failed): (Option<super::audio::Player>, bool) = (None, false);
             loop {
                 match session.reader.recv::<ServerMsg>()? {
                     ServerMsg::NewToken { id, token } => {
@@ -283,6 +287,20 @@ fn connect_once(
                         emit(Event::Paired);
                     }
                     ServerMsg::Ping => {}
+                    ServerMsg::Audio { rate, channels, samples } => {
+                        if player.is_none() && !audio_failed {
+                            match super::audio::Player::new() {
+                                Ok(p) => player = Some(p),
+                                Err(e) => {
+                                    audio_failed = true;
+                                    emit(Event::Notice(format!("No sound on this computer: {e}")));
+                                }
+                            }
+                        }
+                        if let Some(p) = &mut player {
+                            p.push(rate, channels, &samples);
+                        }
+                    }
                     ServerMsg::Notice(m) => {
                         *notice.lock().unwrap() = Some(m.clone());
                         emit(Event::Notice(m))

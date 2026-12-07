@@ -1,3 +1,4 @@
+mod audio;
 mod input;
 mod keymap;
 pub mod perm;
@@ -225,6 +226,7 @@ fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
                 }
                 ClientMsg::RequestKeyframe => st_r.keyframe.store(true, Ordering::Relaxed),
                 ClientMsg::Caps { ping } => st_r.ping.store(ping, Ordering::Relaxed),
+                ClientMsg::Audio(on) => st_r.audio.store(on, Ordering::Relaxed),
                 other => inj.handle(other),
             }
         }
@@ -278,6 +280,8 @@ struct StreamSettings {
     ping: AtomicBool,
     /// Adaptive bitrate: what the link can carry right now (<= bitrate_kbps, the user's ceiling).
     target_kbps: AtomicU32,
+    /// The viewer wants the Mac's sound.
+    audio: AtomicBool,
 }
 
 impl Default for StreamSettings {
@@ -292,6 +296,7 @@ impl Default for StreamSettings {
             ready: AtomicBool::new(false),
             ping: AtomicBool::new(false),
             target_kbps: AtomicU32::new(6000),
+            audio: AtomicBool::new(false),
         }
     }
 }
@@ -420,6 +425,8 @@ fn stream_screen(
     let failed = AtomicBool::new(false);
     let err: Mutex<Option<String>> = Mutex::new(None);
     let (sent, bytes, busy_us) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let audio_chunks = AtomicU64::new(0);
+    let audio_chunks = &audio_chunks;
     let debug = std::env::var_os("LANVIEW_DEBUG").is_some();
 
     std::thread::scope(|sc| {
@@ -428,13 +435,58 @@ fn stream_screen(
         let ping_tx = otx.clone();
         let (failed, err, sent, bytes, busy_us) = (&failed, &err, &sent, &bytes, &busy_us);
 
-        // stage 3: network
+        // audio: captured only while the viewer asks for it
+        let (atx, arx) = sync_channel::<Vec<i16>>(8);
         sc.spawn(move || {
-            for m in orx {
-                if let Err(e) = writer.send(&m) {
+            let mut cap: Option<audio::Capture> = None;
+            let mut warned = false;
+            while alive.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
+                let want = st.audio.load(Ordering::Relaxed);
+                if want && cap.is_none() {
+                    match audio::start(atx.clone()) {
+                        Ok(c) => cap = Some(c),
+                        Err(e) if !warned => {
+                            eprintln!("audio capture failed: {e}");
+                            warned = true;
+                        }
+                        Err(_) => {}
+                    }
+                } else if !want && cap.is_some() {
+                    cap = None;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        // stage 3: network. Audio goes first: a late audio chunk is an audible glitch, a late frame isn't.
+        sc.spawn(move || {
+            let send = |writer: &mut secure::SecureWriter, m: &ServerMsg| -> bool {
+                if let Err(e) = writer.send(m) {
                     *err.lock().unwrap() = Some(e.to_string());
                     failed.store(true, Ordering::SeqCst);
-                    break;
+                    return false;
+                }
+                true
+            };
+            'outer: loop {
+                while let Ok(samples) = arx.try_recv() {
+                    if !st.audio.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let m = ServerMsg::Audio { rate: audio::RATE, channels: audio::CHANNELS, samples };
+                    audio_chunks.fetch_add(1, Ordering::Relaxed);
+                    if !send(writer, &m) {
+                        break 'outer;
+                    }
+                }
+                match orx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(m) => {
+                        if !send(writer, &m) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
@@ -597,12 +649,13 @@ fn stream_screen(
                 let (s_now, b_now, u_now) = (sent.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed), busy_us.load(Ordering::Relaxed));
                 let n = (s_now - stat_sent).max(1) as f64;
                 eprintln!(
-                    "[stats] captured {:.1} fps, sent {:.1} fps, {:.1} Mbit/s (target {:.1}), encode {:.1} ms/frame",
+                    "[stats] captured {:.1} fps, sent {:.1} fps, {:.1} Mbit/s (target {:.1}), encode {:.1} ms/frame, audio chunks {}",
                     (seq - stat_seq) as f64 / secs,
                     (s_now - stat_sent) as f64 / secs,
                     (b_now - stat_bytes) as f64 * 8.0 / 1e6 / secs,
                     st.target_kbps.load(Ordering::Relaxed) as f64 / 1000.0,
-                    (u_now - stat_busy) as f64 / 1000.0 / n
+                    (u_now - stat_busy) as f64 / 1000.0 / n,
+                    audio_chunks.load(Ordering::Relaxed)
                 );
                 (stat_t, stat_seq, stat_sent, stat_bytes, stat_busy) = (Instant::now(), seq, s_now, b_now, u_now);
             }

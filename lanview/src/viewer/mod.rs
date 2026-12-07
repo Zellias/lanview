@@ -1,3 +1,4 @@
+mod audio;
 mod gpu;
 mod keys;
 pub mod net;
@@ -47,6 +48,7 @@ pub struct ViewerPanel {
     ctrl_as_cmd: bool,
     natural_scroll: bool,
     remote_cursor: bool,
+    audio: bool,
     ui_us: u64,
     // input state
     prev_mods: egui::Modifiers,
@@ -81,6 +83,7 @@ impl ViewerPanel {
             ctrl_as_cmd: !cfg!(target_os = "macos"),
             natural_scroll: false,
             remote_cursor: false,
+            audio: true,
             ui_us: 0,
             prev_mods: Default::default(),
             pressed_mods: vec![],
@@ -108,7 +111,7 @@ impl ViewerPanel {
     }
 
     fn prefs(&self) -> net::StreamPrefs {
-        net::StreamPrefs { h264: self.h264, bitrate_kbps: self.bitrate_mbps * 1000, remote_cursor: self.remote_cursor }
+        net::StreamPrefs { h264: self.h264, bitrate_kbps: self.bitrate_mbps * 1000, remote_cursor: self.remote_cursor, audio: self.audio }
     }
 
     fn connect(&mut self, ctx: &egui::Context, dest: net::Dest, name: String, pin: Option<String>) {
@@ -247,6 +250,7 @@ impl ViewerPanel {
             ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("max quality (Mbit/s, adapts to Wi-Fi)"));
             ui.checkbox(&mut self.ctrl_as_cmd, "Use Ctrl as Cmd on the Mac (Ctrl+C = copy)");
             ui.checkbox(&mut self.natural_scroll, "Reverse scroll direction");
+            ui.checkbox(&mut self.audio, "Play the Mac's sound on this computer");
             ui.checkbox(&mut self.remote_cursor, "Draw the Mac's cursor in the picture (laggier; applies on next connect)");
         });
     }
@@ -275,6 +279,11 @@ impl ViewerPanel {
                 if changed {
                     if let Some(a) = &self.active {
                         let _ = a.tx.send(self.prefs().message());
+                    }
+                }
+                if ui.checkbox(&mut self.audio, "Sound").changed() {
+                    if let Some(a) = &self.active {
+                        let _ = a.tx.send(ClientMsg::Audio(self.audio));
                     }
                 }
                 ui.checkbox(&mut self.ctrl_as_cmd, "Ctrl = Cmd");
@@ -540,7 +549,7 @@ pub fn probe(args: &[String]) -> anyhow::Result<()> {
     let (etx, erx) = mpsc::channel();
     let ctl = Arc::new(net::Control::default());
     let c2 = ctl.clone();
-    let prefs = net::StreamPrefs { h264: std::env::var_os("LANVIEW_JPEG").is_none(), bitrate_kbps: 8000, remote_cursor: false };
+    let prefs = net::StreamPrefs { h264: std::env::var_os("LANVIEW_JPEG").is_none(), bitrate_kbps: 8000, remote_cursor: false, audio: std::env::var_os("LANVIEW_AUDIO").is_some() };
     std::thread::spawn(move || net::run(net::Dest::Arg(addr), pin, prefs, rx, c2, move |e| { let _ = etx.send(e); }));
     let _keep = tx;
     let (mut n, mut first, mut t0) = (0u32, true, std::time::Instant::now());

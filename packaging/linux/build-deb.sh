@@ -27,7 +27,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: curl, policykit-1 | pkexec, libc6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libgl1
+Depends: curl, policykit-1 | pkexec, libc6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libgl1, libasound2t64 | libasound2
 Maintainer: LanView <lanview@localhost>
 Description: Personal LAN remote desktop viewer
  Connects to the LanView server on your Mac mini.

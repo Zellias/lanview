@@ -43,6 +43,8 @@ pub enum ServerMsg {
     /// Keep-alive while the screen is static (only sent to viewers that announced `Caps { ping: true }`),
     /// so the viewer can notice a dead link within seconds and reconnect.
     Ping,
+    /// System audio from the Mac: interleaved 16-bit PCM (only sent after `ClientMsg::Audio(true)`).
+    Audio { rate: u32, channels: u8, samples: Vec<i16> },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,4 +71,6 @@ pub enum ClientMsg {
     RequestKeyframe,
     /// What this viewer understands. Sent once after `Settings`.
     Caps { ping: bool },
+    /// Turn the Mac's sound on/off for this viewer.
+    Audio(bool),
 }
