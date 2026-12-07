@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "lanview"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1707,6 +1707,7 @@ dependencies = [
  "libc",
  "mdns-sd",
  "openh264",
+ "openh264-sys2",
  "proto",
  "scap",
  "serde",

@@ -159,7 +159,7 @@ impl Drop for StayAwake {
 /// piling up seconds of video in the socket (that pile-up is what turns a hiccup into lag).
 fn limit_send_buffer(stream: &TcpStream) {
     use std::os::fd::AsRawFd;
-    let size: libc::c_int = 512 * 1024;
+    let size: libc::c_int = 256 * 1024;
     unsafe {
         libc::setsockopt(
             stream.as_raw_fd(),
@@ -216,6 +216,8 @@ fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
                     st_r.quality.store(quality.clamp(10, 100), Ordering::Relaxed);
                     st_r.fps.store(fps.clamp(5, 60), Ordering::Relaxed);
                     st_r.bitrate_kbps.store(bitrate_kbps.clamp(500, 100_000), Ordering::Relaxed);
+                    // start moderate and let the controller climb: a too-high start floods weak Wi-Fi
+                    st_r.target_kbps.store(bitrate_kbps.clamp(500, 100_000).min(6000), Ordering::Relaxed);
                     st_r.h264.store(h264, Ordering::Relaxed);
                     st_r.remote_cursor.store(remote_cursor, Ordering::Relaxed);
                     st_r.ready.store(true, Ordering::SeqCst);
@@ -237,7 +239,7 @@ fn handle(stream: TcpStream, status: &HostStatus, peer: &str) -> Result<()> {
             "Mac: Accessibility is not allowed for LanView, so mouse and keyboard are blocked. On the Mac: open LanView > This Mac (server) > step 3.".into(),
         ));
     }
-    let result = stream_screen(&mut writer, &alive, &st);
+    let result = stream_screen(&mut writer, &alive, &st, std::os::fd::AsRawFd::as_raw_fd(&stream));
     if let Err(e) = &result {
         let _ = writer.send(&ServerMsg::Notice(format!("Mac: {e:#}")));
     }
@@ -274,6 +276,8 @@ struct StreamSettings {
     ready: AtomicBool,
     /// The viewer understands `ServerMsg::Ping`.
     ping: AtomicBool,
+    /// Adaptive bitrate: what the link can carry right now (<= bitrate_kbps, the user's ceiling).
+    target_kbps: AtomicU32,
 }
 
 impl Default for StreamSettings {
@@ -287,27 +291,31 @@ impl Default for StreamSettings {
             remote_cursor: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             ping: AtomicBool::new(false),
+            target_kbps: AtomicU32::new(6000),
         }
     }
 }
 
 fn make_encoder(_w: usize, _h: usize, st: &StreamSettings) -> Result<openh264::encoder::Encoder> {
     use openh264::encoder::*;
-    // Quality mode keeps every frame (bitrate mode + frame skipping dropped ~60% of frames in motion).
-    // The "Mbit/s" slider picks how coarse the picture may get.
-    let (min_qp, max_qp) = match st.bitrate_kbps.load(Ordering::Relaxed) {
-        40_000.. => (10, 20), // highest quality (default)
-        20_000.. => (12, 26),
-        8_000.. => (16, 32),
-        4_000.. => (18, 38),
-        _ => (20, 42),
+    // Bitrate mode without frame skipping: every frame is kept, the encoder raises the QP when the
+    // adaptive target (what the network can carry right now) is low. The slider sets the ceiling,
+    // and the best quality allowed (min QP).
+    let min_qp = match st.bitrate_kbps.load(Ordering::Relaxed) {
+        40_000.. => 10,
+        20_000.. => 12,
+        8_000.. => 16,
+        4_000.. => 18,
+        _ => 20,
     };
+    let target = st.target_kbps.load(Ordering::Relaxed).max(500);
     let cfg = EncoderConfig::new()
         .usage_type(UsageType::ScreenContentRealTime)
         .max_frame_rate(FrameRate::from_hz(60.0))
-        .rate_control_mode(RateControlMode::Quality)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .bitrate(BitRate::from_bps(target * 1000))
         .skip_frames(false)
-        .qp(QpRange::new(min_qp, max_qp))
+        .qp(QpRange::new(min_qp, 44))
         .complexity(Complexity::Low)
         .intra_frame_period(IntraFramePeriod::from_num_frames(3600))
         // No periodic keyframes: TCP never loses data, and a big keyframe stalls Wi-Fi every few seconds.
@@ -315,6 +323,22 @@ fn make_encoder(_w: usize, _h: usize, st: &StreamSettings) -> Result<openh264::e
         .max_slice_len(30000)
         .num_threads(8);
     Ok(Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)?)
+}
+
+/// Change the encoder's target bitrate without restarting it (a restart would cost a keyframe).
+fn set_encoder_bitrate(enc: &mut openh264::encoder::Encoder, kbps: u32) {
+    let mut info = openh264_sys2::TagBitrateInfo { iLayer: openh264_sys2::SPATIAL_LAYER_ALL, iBitrate: (kbps * 1000) as i32 };
+    unsafe {
+        enc.raw_api().set_option(openh264_sys2::ENCODER_OPTION_BITRATE, &mut info as *mut _ as *mut std::ffi::c_void);
+    }
+}
+
+/// Bytes written to the socket that the network has not taken yet (macOS SO_NWRITE).
+fn unsent_bytes(fd: std::os::fd::RawFd) -> u32 {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_NWRITE, &mut v as *mut _ as *mut libc::c_void, &mut len) };
+    if r == 0 { v.max(0) as u32 } else { 0 }
 }
 
 /// Newest captured frame, shared between the capture thread and the encoder loop.
@@ -378,7 +402,12 @@ enum Job {
 
 /// Three-stage pipeline so convert / encode / send overlap on different frames:
 ///   this thread: pace + newest frame + BGRA->YUV   ->   encoder thread   ->   sender thread
-fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_arc: &Arc<StreamSettings>) -> Result<()> {
+fn stream_screen(
+    writer: &mut secure::SecureWriter,
+    alive: &Arc<AtomicBool>,
+    st_arc: &Arc<StreamSettings>,
+    fd: std::os::fd::RawFd,
+) -> Result<()> {
     let st: &StreamSettings = st_arc;
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc::sync_channel;
@@ -413,6 +442,7 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
         // stage 2: encode
         sc.spawn(move || {
             let mut encoder: Option<(openh264::encoder::Encoder, usize, usize, u32)> = None;
+            let mut applied_target = 0u32;
             let mut jpeg = Vec::with_capacity(512 * 1024);
             for job in jrx {
                 let t = Instant::now();
@@ -421,9 +451,15 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
                         let kbps = st.bitrate_kbps.load(Ordering::Relaxed);
                         if encoder.as_ref().is_none_or(|(_, ew, eh, ek)| (*ew, *eh, *ek) != (w & !1, h & !1, kbps)) {
                             encoder = Some((make_encoder(w, h, st)?, w & !1, h & !1, kbps));
+                            applied_target = st.target_kbps.load(Ordering::Relaxed);
                             st.keyframe.store(true, Ordering::Relaxed);
                         }
                         let (enc, _, _, _) = encoder.as_mut().unwrap();
+                        let target = st.target_kbps.load(Ordering::Relaxed);
+                        if target != applied_target {
+                            set_encoder_bitrate(enc, target);
+                            applied_target = target;
+                        }
                         if st.keyframe.swap(false, Ordering::Relaxed) {
                             enc.force_intra_frame();
                         }
@@ -463,6 +499,10 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
 
         // stage 1: pace, take the newest frame, convert
         let (mut last_seq, mut next_due, mut last_out) = (0u64, Instant::now(), Instant::now());
+        // Adaptive bitrate controller: watch how much video is still waiting in the socket.
+        // A backlog means the Wi-Fi can't carry the current rate -> cut it quickly (that backlog is
+        // exactly what shows up as lag and stutter). An empty socket for a while -> raise it slowly.
+        let (mut abr_t, mut abr_good) = (Instant::now(), 0u32);
         let (mut stat_t, mut stat_seq, mut stat_sent, mut stat_bytes, mut stat_busy) = (Instant::now(), 0u64, 0u64, 0u64, 0u64);
         while alive.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
             // Fixed-schedule pacing: sleep() wakes ~1 ms late on macOS, which would otherwise add up (56 fps instead of 60).
@@ -526,16 +566,42 @@ fn stream_screen(writer: &mut secure::SecureWriter, alive: &Arc<AtomicBool>, st_
             }
             last_out = Instant::now();
 
+            if abr_t.elapsed() >= Duration::from_millis(200) {
+                abr_t = Instant::now();
+                let ceiling = st.bitrate_kbps.load(Ordering::Relaxed);
+                let target = st.target_kbps.load(Ordering::Relaxed);
+                // how long the queued bytes take to leave at the current rate
+                let queued_ms = unsent_bytes(fd) as u64 * 8 / target.max(1) as u64;
+                let new = if queued_ms > 80 {
+                    abr_good = 0;
+                    (target * 7 / 10).max(1500)
+                } else if queued_ms < 20 {
+                    abr_good += 1;
+                    if abr_good >= 10 { abr_good = 0; (target * 115 / 100).min(ceiling) } else { target }
+                } else {
+                    abr_good = 0;
+                    target
+                };
+                let new = new.min(ceiling);
+                if new != target {
+                    st.target_kbps.store(new, Ordering::Relaxed);
+                    if debug {
+                        eprintln!("[abr] queued {queued_ms} ms -> target {} kbit/s", new);
+                    }
+                }
+            }
+
             if debug && stat_t.elapsed() >= Duration::from_secs(5) {
                 let secs = stat_t.elapsed().as_secs_f64();
                 let seq = slot.0.lock().unwrap().seq;
                 let (s_now, b_now, u_now) = (sent.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed), busy_us.load(Ordering::Relaxed));
                 let n = (s_now - stat_sent).max(1) as f64;
                 eprintln!(
-                    "[stats] captured {:.1} fps, sent {:.1} fps, {:.1} Mbit/s, encode {:.1} ms/frame",
+                    "[stats] captured {:.1} fps, sent {:.1} fps, {:.1} Mbit/s (target {:.1}), encode {:.1} ms/frame",
                     (seq - stat_seq) as f64 / secs,
                     (s_now - stat_sent) as f64 / secs,
                     (b_now - stat_bytes) as f64 * 8.0 / 1e6 / secs,
+                    st.target_kbps.load(Ordering::Relaxed) as f64 / 1000.0,
                     (u_now - stat_busy) as f64 / 1000.0 / n
                 );
                 (stat_t, stat_seq, stat_sent, stat_bytes, stat_busy) = (Instant::now(), seq, s_now, b_now, u_now);
@@ -635,35 +701,65 @@ fn uninstall() -> Result<()> {
 fn bench_encode() -> Result<()> {
     use openh264::encoder::*;
     let (w, h) = (1920usize, 1080usize);
+    // a "document" taller than the screen: lines of glyph-like blocks on white, plus a coloured header
+    let doc_h = h * 3;
+    let mut doc = vec![255u8; w * doc_h * 4];
+    let mut seed = 12345u32;
+    for line in 0..doc_h / 22 {
+        let y0 = line * 22 + 4;
+        let mut x = 40 + (line % 5) * 10;
+        while x < w - 60 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let gw = 4 + (seed >> 16) as usize % 9;
+            if (seed >> 8) % 7 != 0 {
+                for yy in y0..y0 + 12 {
+                    for xx in x..x + gw {
+                        if (xx + yy + (seed as usize >> 4)) % 3 != 0 {
+                            let i = (yy * w + xx) * 4;
+                            doc[i] = 30; doc[i + 1] = 30; doc[i + 2] = 30;
+                        }
+                    }
+                }
+            }
+            x += gw + 2;
+        }
+    }
     let frame = |t: usize| -> Vec<u8> {
-        let mut v = vec![255u8; w * h * 4];
-        for y in 0..h {
+        let off = (t * 12) % (doc_h - h); // scrolling 12 px per frame (fast scroll)
+        let mut v = doc[off * w * 4..(off + h) * w * 4].to_vec();
+        for y in 0..60 {
             for x in 0..w {
                 let i = (y * w + x) * 4;
-                let bx = (x + t * 24) % 512;
-                let by = (y + t * 9) % 512;
-                v[i] = ((bx ^ by) & 255) as u8;
-                v[i + 1] = ((bx * 3 + t) & 255) as u8;
-                v[i + 2] = ((by * 2) & 255) as u8;
+                v[i] = 200; v[i + 1] = 120; v[i + 2] = 40;
             }
         }
         v
     };
-    let frames: Vec<Vec<u8>> = (0..60).map(frame).collect();
+    let frames: Vec<Vec<u8>> = (0..120).map(frame).collect();
     let mk = |threads: u16, cx: Complexity| {
         EncoderConfig::new().usage_type(UsageType::ScreenContentRealTime).max_frame_rate(FrameRate::from_hz(60.0))
             .rate_control_mode(RateControlMode::Quality).skip_frames(false).qp(QpRange::new(16, 34)).complexity(cx).num_threads(threads)
     };
+    let br = |kbps: u32| {
+        mk(8, Complexity::Low).max_slice_len(30000).rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(kbps * 1000)).qp(QpRange::new(12, 44))
+    };
     let configs: Vec<(&str, EncoderConfig)> = vec![
-        ("single slice", mk(1, Complexity::Low)),
-        ("sizelimit 30000 x8thr", mk(8, Complexity::Low).max_slice_len(30000)),
-        ("sizelimit 12000 x8thr", mk(8, Complexity::Low).max_slice_len(12000)),
-        ("sizelimit 6000 x8thr", mk(8, Complexity::Low).max_slice_len(6000)),
+        ("quality x8thr", mk(8, Complexity::Low).max_slice_len(30000)),
+        ("bitrate 3M", br(3000)),
+        ("bitrate 6M", br(6000)),
+        ("bitrate 12M", br(12000)),
     ];
     for (name, cfg) in configs {
         let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)?;
         let (mut conv, mut encode, mut out, mut bytes) = (0.0, 0.0, 0, 0usize);
-        for f in &frames {
+        for (i, f) in frames.iter().cycle().take(frames.len() * 4).enumerate() {
+            if i < frames.len() * 3 {
+                // warm-up (rate control settles): only the last second is measured
+                let yuv = openh264::formats::YUVBuffer::from_rgb8_source(openh264::formats::BgraSliceU8::new(f, (w, h)));
+                let _ = enc.encode(&yuv)?;
+                continue;
+            }
             let t = Instant::now();
             let yuv = openh264::formats::YUVBuffer::from_rgb8_source(openh264::formats::BgraSliceU8::new(f, (w, h)));
             conv += t.elapsed().as_secs_f64();
@@ -677,8 +773,8 @@ fn bench_encode() -> Result<()> {
             }
         }
         let n = frames.len() as f64;
-        println!("{name:22} convert {:.1} ms  encode {:.1} ms  => max {:.0} fps | frames kept {out}/{} | {:.1} Mbit/s@30fps",
-            conv / n * 1000.0, encode / n * 1000.0, 1.0 / ((conv + encode) / n), frames.len(), bytes as f64 * 8.0 / 1e6 / (n / 30.0));
+        println!("{name:22} convert {:.1} ms  encode {:.1} ms  => max {:.0} fps | frames kept {out}/{} | {:.1} Mbit/s@60fps",
+            conv / n * 1000.0, encode / n * 1000.0, 1.0 / ((conv + encode) / n), frames.len(), bytes as f64 * 8.0 / 1e6 / (n / 60.0));
     }
     Ok(())
 }

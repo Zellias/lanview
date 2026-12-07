@@ -244,7 +244,7 @@ impl ViewerPanel {
         ui.add_space(10.0);
         ui.collapsing("Settings", |ui| {
             ui.checkbox(&mut self.h264, "H.264 video (smooth, low bandwidth)");
-            ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("quality (Mbit/s)"));
+            ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("max quality (Mbit/s, adapts to Wi-Fi)"));
             ui.checkbox(&mut self.ctrl_as_cmd, "Use Ctrl as Cmd on the Mac (Ctrl+C = copy)");
             ui.checkbox(&mut self.natural_scroll, "Reverse scroll direction");
             ui.checkbox(&mut self.remote_cursor, "Draw the Mac's cursor in the picture (laggier; applies on next connect)");
@@ -271,7 +271,7 @@ impl ViewerPanel {
                 }
                 let mut changed = false;
                 changed |= ui.checkbox(&mut self.h264, "H.264").changed();
-                changed |= ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("quality (Mbit/s)")).changed();
+                changed |= ui.add(egui::Slider::new(&mut self.bitrate_mbps, 2..=100).text("max quality (Mbit/s, adapts to Wi-Fi)")).changed();
                 if changed {
                     if let Some(a) = &self.active {
                         let _ = a.tx.send(self.prefs().message());
